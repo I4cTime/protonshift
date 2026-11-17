@@ -24,6 +24,11 @@ it can be undone.
 The same rules apply to the bundled pack as to any pack loaded later from
 elsewhere. Nothing here is relaxed because the file ships with the app.
 
+They also apply unchanged to a Heroic game. Heroic does not use a shell: it
+passes a game's environment, wrappers and arguments on as a list. A variable
+or a wrapper still decides what code runs, so a rule gets no more room there
+than it has with Steam.
+
 ## File shape
 
 ```json
@@ -89,13 +94,21 @@ object is rejected whole.
 
 ## Matching
 
-`match` holds up to five parts. Every part that is present must hold.
+`match` holds up to six parts. Every part that is present must hold.
 At least one of `app_ids` and `log`, or a `when` that uses `launch_has` or
 `env_set`, must be present: a rule that matches every game on every machine
-is not a rule.
+is not a rule. `launchers` on its own does not count.
 
+- `launchers`: a list of `steam` and `heroic`, the launchers whose games the
+  rule applies to. Absent means `steam` only, so a rule reaches the games of
+  another launcher only after someone has checked that the situation and the
+  remedy hold there. Non-Steam shortcuts count as `steam`. Lutris games are
+  not matched against the pack at all: Lutris keeps no log of a game's last
+  run, and ProtonShift does not change its settings.
 - `app_ids`: a list of Steam App IDs (decimal digits only). The rule applies
-  to those games. Absent means any game.
+  to those games. Absent means any game. A rule with `app_ids` may not list
+  a launcher other than `steam`: a GOG id can be the same number as a Steam
+  App ID and mean another game.
 - `log`: a list of regular expressions (Python `re` syntax). The rule matches
   when any one of them is found in any single line of the log tail. Each
   expression must compile, must be at most 300 characters, and must contain
@@ -118,6 +131,10 @@ is not a rule.
   joins the text around it. So `kernel(?:32|64)` has 6 in a row and is
   rejected, while `kernel32\.dll` is fine.
   With no log on disk, a rule that has a `log` part does not match.
+
+  The log of a Steam game is its Proton log (`steam-<appid>.log`). The log
+  of a Heroic game is that game's `launch.log`, which Heroic only fills
+  when its verbose logs setting is on.
 - `log_also`: a list of regular expressions under the same limits. Every one
   of them must also be found somewhere in the log tail, each in any line.
   It is only allowed together with `log`. Use it for a line that healthy
@@ -142,9 +159,16 @@ is not a rule.
 | `proton_family` | list of `valve`, `ge`, `cachyos`, `other` | the game's Proton build belongs to a listed family |
 | `proton_major_min` | integer, 0 or more | the build's major version is at least this |
 | `proton_major_max` | integer, not below the minimum | the build's major version is at most this |
+| `runner` | list of `proton`, `wine` | the game runs through a build of a listed kind |
 | `launch_has` | list of words (same characters as `remove_word`) | every listed word is in the launch options before `%command%`, as a command name (`gamemoderun`) |
 | `env_set` | list of variable names | every listed variable is set in the launch options |
 | `env_unset` | list of variable names | none of the listed variables is set in the launch options |
+
+For a Heroic game, which has no launch options line, `launch_has` looks at
+the command names in the game's wrapper list, and `env_set` and `env_unset`
+look at its environment list. A Steam game that is not a native Linux game
+runs through `proton`. A Heroic game runs through `proton` or `wine`
+according to the type of the build it is set to use.
 
 A fact the app could not find out never satisfies a condition. A game on
 Steam's default Proton has no known family or version, so a rule with
@@ -193,9 +217,31 @@ Limits, enforced by the loader:
   `LD_LIBRARY_PATH`, `LD_AUDIT`, `PATH`, `PYTHONPATH`, `WINEDLLPATH`,
   `WINEDLLOVERRIDES`, and any name starting with `STEAM_COMPAT_`.
 
+- A rule that lists `heroic` and sets a variable whose name starts with
+  `PROTON_` must have `runner: ["proton"]` in its `when`. On a plain Wine
+  build the variable does nothing, and the finding would offer a fix that
+  changes nothing.
+
 A game argument can only be placed after `%command%`; there is no action
 that puts text in front of it other than `env`. This is by construction, so a
 rule cannot repeat the version 1 mistake of writing `-vulkan %command%`.
+
+### Where an action lands
+
+| `type` | Steam game | Heroic game |
+|---|---|---|
+| `env` | the launch options, before `%command%` | the game's environment list |
+| `unset_env` | removed from the launch options | removed from the environment list |
+| `game_arg` | the launch options, after `%command%` | added to the game's launcher arguments |
+| `remove_word` | the wrapper is removed from before `%command%` | the wrapper with that command name is removed from the wrapper list |
+| `default_proton` | the forced build is removed; Steam picks one | the game's own build is removed; Heroic's default build applies |
+| `manual` | nothing is changed | nothing is changed |
+
+No action adds a wrapper to a Heroic game, and none writes to a Lutris
+game. For a Heroic game the change is written to that game's settings file
+in Heroic's `GamesConfig` folder, into the keys Heroic reads today
+(`enviromentOptions`, `wrapperOptions`, `launcherArgs`, `wineVersion`),
+after a snapshot, exactly as for Steam.
 
 ## User fixes
 
@@ -208,7 +254,8 @@ version 1 entries:
 
 `type` is `env` (uses `key` and `value`) or `launch_arg` (uses `value`).
 Each entry is shown in Diagnose as an `advice` finding marked as the user's
-own. An entry with no `type` is read as `env`, as version 1 did.
+own. An entry with no `type` is read as `env`, as version 1 did. The file is
+named after a Steam App ID, and user fixes are offered for Steam games only.
 
 A user entry is the user's own text on the user's own machine, so it is not
 held to the pack's limits: any variable name that matches the key pattern may
@@ -232,3 +279,9 @@ game arguments.
    fine. Many `fixme:` and some `err:` lines do.
 4. Add the rule to `fix_pack.json`, set `verified` to today, bump `revision`.
 5. Run `pytest tests/test_fix_pack.py`.
+
+To extend a rule to Heroic games, check that the line is printed by Wine,
+DXVK or VKD3D themselves (Proton's own script lines only reach a Steam
+log), that the remedy works outside Steam, and whether it needs a Proton
+build. Then add `"launchers": ["steam", "heroic"]`, and `runner` where it
+applies.
