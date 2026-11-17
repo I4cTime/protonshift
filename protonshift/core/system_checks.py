@@ -225,7 +225,7 @@ def _vulkan_from_manifests(icd_dirs: Sequence[Path]) -> Check:
 
 
 def check_vulkan(
-    run: Runner = host_run, icd_dirs: Sequence[Path] | None = None, flavor: str = "",
+    run: Runner = host_run, icd_dirs: Sequence[Path] | None = None, flavor: str = "", launcher: str = "Steam",
 ) -> Check:
     """Does Vulkan work on a real graphics card? Asks ``vulkaninfo``, else reads driver manifests.
 
@@ -234,12 +234,13 @@ def check_vulkan(
     answer is ``unknown`` and nothing is run. That holds for a working host
     driver too: a host that passes says nothing about the runtime's drivers
     (the NVIDIA one, for example, must match the host driver's version), and a
-    green tick on a guess is what these checks never give.
+    green tick on a guess is what these checks never give. ``launcher`` names
+    the Flatpak in that sentence (Heroic and Lutris ship as Flatpaks too).
     """
     if flavor == "flatpak":
         return Check(
             "vulkan", UNKNOWN, _VULKAN_UNKNOWN,
-            "Steam runs as a Flatpak and brings its own drivers, so a check of the drivers installed on "
+            f"{launcher} runs as a Flatpak and brings its own drivers, so a check of the drivers installed on "
             "this computer does not apply to its games.",
             "",
         )
@@ -366,6 +367,7 @@ def check_vulkan_32bit(
     icd_dirs: Sequence[Path] | None = None,
     lib_dirs: Sequence[Path] | None = None,
     lib64_dirs: Sequence[Path] | None = None,
+    launcher: str = "Steam",
 ) -> Check:
     """Is there a 32-bit Vulkan driver? Judged from the driver libraries' ELF headers.
 
@@ -377,7 +379,7 @@ def check_vulkan_32bit(
     if flavor == "flatpak":
         return Check(
             "vulkan-32bit", UNKNOWN, title_unknown,
-            "Steam runs as a Flatpak and brings its own drivers, so the ones installed on this "
+            f"{launcher} runs as a Flatpak and brings its own drivers, so the ones installed on this "
             "computer don't decide this.",
             "",
         )
@@ -479,6 +481,33 @@ def _same_device(a: Path | None, b: Path | None) -> bool:
 # All together
 # --------------------------------------------------------------------------- #
 
+# The checks about this computer rather than one game. Diagnose marks their
+# findings so a library health scan does not count them against every game.
+MACHINE_CHECK_IDS = frozenset({"vulkan", "vulkan-32bit"})
+
+
+def machine_checks(*, flavor: str, run: Runner = host_run, launcher: str = "Steam") -> list[Check]:
+    """The checks that do not depend on the game: Vulkan and 32-bit Vulkan, in display order.
+
+    ``flavor`` is :func:`steam_flavor`'s answer, or ``"flatpak"`` / ``"native"``
+    for the launcher named by ``launcher``. ``"flatpak"`` runs nothing (see
+    :func:`check_vulkan`).
+    """
+    if flavor == "flatpak":
+        return [check_vulkan(run, flavor=flavor, launcher=launcher),
+                check_vulkan_32bit(flavor, launcher=launcher)]
+    return [check_vulkan(run, flavor=flavor), check_vulkan_32bit(flavor)]
+
+
+def game_checks(*, install_path: Path | None, prefix_path: Path | None) -> list[Check]:
+    """The checks about one game's own folders: free space where it and its prefix live."""
+    checks = [check_disk(install_path, "library")]
+    # One drive, one answer: the same free space twice reads like two problems.
+    if not _same_device(install_path, prefix_path):
+        checks.append(check_disk(prefix_path, "prefix"))
+    return checks
+
+
 def run_checks(
     *,
     steam_root: Path | None,
@@ -487,13 +516,7 @@ def run_checks(
     run: Runner = host_run,
 ) -> list[Check]:
     """Every system check for one game, in display order."""
-    flavor = steam_flavor(steam_root)
-    checks = [
-        check_vulkan(run, flavor=flavor),
-        check_vulkan_32bit(flavor),
-        check_disk(install_path, "library"),
+    return [
+        *machine_checks(flavor=steam_flavor(steam_root), run=run),
+        *game_checks(install_path=install_path, prefix_path=prefix_path),
     ]
-    # One drive, one answer: the same free space twice reads like two problems.
-    if not _same_device(install_path, prefix_path):
-        checks.append(check_disk(prefix_path, "prefix"))
-    return checks
