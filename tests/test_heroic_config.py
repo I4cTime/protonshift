@@ -289,3 +289,32 @@ def test_writer_refuses_non_object_game_slot(root: Path) -> None:
     path.write_text(json.dumps({APP: "oops"}), encoding="utf-8")
     assert write_launch_state(APP, env=[], wrappers=[], launcher_args="", wine=None) is False
     assert _read(path) == {APP: "oops"}
+
+
+
+# --- write_launch_state: only the parts named ---------------------------------------------------------
+
+
+def test_write_only_the_named_parts(root: Path) -> None:
+    path = _game(root, {"winePrefix": "/p", "launcherArgs": "-keep"})
+    assert write_launch_state(APP, env=[("DXVK_ASYNC", "1")], wrappers=[("gamemoderun", "")],
+                              launcher_args="-new", wine=None, parts=["env"])
+    data = json.loads(path.read_text(encoding="utf-8"))[APP]
+    assert data == {"winePrefix": "/p", "launcherArgs": "-keep",
+                    "enviromentOptions": [{"key": "DXVK_ASYNC", "value": "1"}]}
+
+
+def test_write_of_the_build_part_alone(root: Path) -> None:
+    path = _game(root, {"wineVersion": PROTON, "launcherArgs": "-keep"})
+    assert write_launch_state(APP, env=[], wrappers=[], launcher_args="", wine=None, parts=("wine",))
+    assert json.loads(path.read_text(encoding="utf-8"))[APP] == {"launcherArgs": "-keep"}
+
+
+def test_parts_unnamed_are_still_validated_before_writing(root: Path) -> None:
+    path = _game(root, {"launcherArgs": "-keep"})
+    before = path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        write_launch_state(APP, env=[("1BAD", "x")], wrappers=[], launcher_args="", wine=None, parts=["wrappers"])
+    with pytest.raises(ValueError):
+        write_launch_state(APP, env=[], wrappers=[], launcher_args="", wine=None, parts=["environment"])
+    assert path.read_text(encoding="utf-8") == before

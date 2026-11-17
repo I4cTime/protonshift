@@ -25,6 +25,12 @@ Each finding below follows what upstream Heroic does (HeroicGamesLauncher at
   for native games as well.
 - verbose logs off: the launch log then says logs are disabled and holds
   none of the game's output.
+
+Every test of whether a build, wrapper or folder is there goes through
+``path_state`` (True there, False gone, None cannot tell). The default
+tests the path as given; Diagnose passes one that knows ProtonShift's own
+Flatpak, where a host path may be out of sight. None always becomes
+"could not check", never "gone".
 """
 
 from __future__ import annotations
@@ -45,6 +51,16 @@ _SANDBOX_PREFIXES = ("/usr", "/app", "/bin", "/sbin", "/lib", "/lib32", "/lib64"
 
 _VERBOSE_WHERE = "In Heroic, open the game's settings, Advanced tab, and turn on Enable verbose logs."
 
+PathState = Callable[[Path], "bool | None"]
+
+
+def exists_state(path: Path) -> bool | None:
+    """The default ``path_state``: whether ``path`` exists as given; None when that cannot be read."""
+    try:
+        return path.exists()
+    except (OSError, ValueError):
+        return None
+
 
 def _in_sandbox(path: str) -> bool:
     return any(path == p or path.startswith(p + "/") for p in _SANDBOX_PREFIXES)
@@ -56,17 +72,22 @@ def _wine_checkable(wine: HeroicWine, flatpak: bool) -> bool:
     return not any(_in_sandbox(p) for p in (wine.bin, wine.wineserver) if p)
 
 
-def _wine_valid(wine: HeroicWine) -> bool:
-    """``validWine`` upstream: the program exists, and for Wine its wineserver."""
+def _wine_valid(wine: HeroicWine, path_state: PathState) -> bool | None:
+    """``validWine`` upstream: the program exists, and for Wine its wineserver. None when it can't be told."""
     needed = [wine.bin, wine.wineserver] if wine.type == "wine" else [wine.bin]
-    return all(p and Path(p).exists() for p in needed)
+    if not all(needed):
+        return False
+    states = [path_state(Path(p)) for p in needed]
+    if False in states:
+        return False
+    return None if None in states else True
 
 
 def _kind(wine: HeroicWine) -> str:
     return "Proton" if wine.type == "proton" else "Wine"
 
 
-def _check_wine(settings: HeroicLaunchSettings, flatpak: bool) -> list[dict[str, Any]]:
+def _check_wine(settings: HeroicLaunchSettings, flatpak: bool, path_state: PathState) -> list[dict[str, Any]]:
     wine = settings.wine
     if wine is None:
         return [finding(
@@ -83,16 +104,22 @@ def _check_wine(settings: HeroicLaunchSettings, flatpak: bool) -> list[dict[str,
             "where ProtonShift cannot look.",
             id="heroic-wine-unchecked",
         )]
-    if _wine_valid(wine):
+    valid = _wine_valid(wine, path_state)
+    if valid is None:
+        return [finding(
+            "info", f"Could not check the {kind} build: {wine.name}",
+            "ProtonShift cannot see the folder this build is in from where it runs, so it cannot tell "
+            "whether the build is still there.",
+            id="heroic-wine-unchecked",
+        )]
+    if valid:
         return [finding("ok", f"{kind} build is installed: {wine.name}", id="heroic-wine-ok")]
 
     default = settings.default_wine
-    default_ok = (
-        default is not None
-        and default.bin != wine.bin
-        and _wine_checkable(default, flatpak)
-        and _wine_valid(default)
-    )
+    default_state: bool | None = False
+    if default is not None and default.bin != wine.bin:
+        default_state = _wine_valid(default, path_state) if _wine_checkable(default, flatpak) else False
+    default_ok = default_state is True
     if not settings.own_wine:
         return [finding(
             "warn", f"Heroic's default {kind} build is gone: {wine.name}",
@@ -101,6 +128,14 @@ def _check_wine(settings: HeroicLaunchSettings, flatpak: bool) -> list[dict[str,
             "In Heroic, open Settings and pick an installed build as the default, "
             "or pick one in this game's settings.",
             id="heroic-wine-default-gone",
+        )]
+    if default_state is None:
+        return [finding(
+            "warn", f"The game's {kind} build is gone: {wine.name}",
+            "It is still chosen for this game but is no longer installed. When you start the game, "
+            "Heroic offers another build it finds or tries to download one.",
+            "In Heroic, open the game's settings and pick an installed Wine or Proton build.",
+            id="heroic-wine-gone",
         )]
     if default_ok and default is not None:
         return [finding(
@@ -123,7 +158,7 @@ def _check_wine(settings: HeroicLaunchSettings, flatpak: bool) -> list[dict[str,
 
 
 def _check_wrappers(
-    settings: HeroicLaunchSettings, flatpak: bool, tool_exists: Callable[[str], bool]
+    settings: HeroicLaunchSettings, flatpak: bool, tool_exists: Callable[[str], bool], path_state: PathState,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     found: list[str] = []
@@ -138,7 +173,7 @@ def _check_wrappers(
             if flatpak and _in_sandbox(exe):
                 state = None
             else:
-                state = Path(exe).exists()
+                state = path_state(Path(exe))
         elif "/" in exe:
             state = None  # relative to a folder that depends on the store
         else:
@@ -213,17 +248,29 @@ def check_heroic(
     is_native: bool,
     flatpak: bool,
     tool_exists: Callable[[str], bool],
+    path_state: PathState = exists_state,
 ) -> list[dict[str, Any]]:
     """All findings for one Heroic game, most serious first.
 
     ``settings`` is None when they could not be read; ``flatpak`` is True
     when the game's Heroic is the Flatpak (its programs and Wine builds then
     live partly inside a sandbox ProtonShift cannot see); ``tool_exists``
-    tells whether a command is on the host's PATH.
+    tells whether a command is on the host's PATH; ``path_state`` whether a
+    path is there (see the module docstring).
     """
     out: list[dict[str, Any]] = []
 
-    if install_path is None or not install_path.is_dir():
+    install_state = path_state(install_path) if install_path is not None else False
+    if install_state is True and path_state is exists_state:
+        install_state = install_path is not None and install_path.is_dir()  # a file is not the folder
+    if install_state is None:
+        out.append(finding(
+            "info", "Could not check the game's folder",
+            f"ProtonShift cannot see {install_path} from where it runs, so it cannot tell whether the "
+            "game's files are there.",
+            id="heroic-install-unchecked",
+        ))
+    elif not install_state:
         out.append(finding(
             "error", "The install folder is missing",
             str(install_path) if install_path else "Heroic lists the game, but its folder isn't on disk.",
@@ -243,8 +290,8 @@ def check_heroic(
         ))
     else:
         if not is_native:
-            out.extend(_check_wine(settings, flatpak))
-        out.extend(_check_wrappers(settings, flatpak, tool_exists))
+            out.extend(_check_wine(settings, flatpak, path_state))
+        out.extend(_check_wrappers(settings, flatpak, tool_exists, path_state))
         out.extend(_check_tools(settings, flatpak, tool_exists))
         if settings.verbose_logs:
             out.append(finding("ok", "Verbose logs are on",

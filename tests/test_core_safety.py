@@ -542,3 +542,22 @@ def test_user_env_value_that_quoting_cannot_hold_is_refused(value: str) -> None:
     change = plan([Action("env", key="KEY", value=value)], GameState("%command%", ""), user=True)
     assert change.blocked
     assert change.after.launch_options == "%command%"
+
+
+# --------------------------------------------------------------------------- #
+# Heroic snapshot ids: the id becomes a file name, like the shader cache's app id
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("bad_id", ["..", "a/b", ".hidden", "", "a" * 129, "a\x00b", "../../etc/passwd"])
+def test_heroic_snapshot_rejects_bad_id(bad_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from protonshift.core import snapshots
+    from protonshift.core.snapshots import HeroicState
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    state = HeroicState((), (), "", None)
+    assert not snapshots.heroic_id_ok(bad_id)
+    with pytest.raises(ValueError):
+        snapshots.record_heroic(bad_id, "label", "finding", state, HeroicState((), (), "-x", None))
+    assert snapshots.heroic_history(bad_id) == []
+    # nothing was created anywhere under the home folder
+    assert not (tmp_path / ".config").exists()
