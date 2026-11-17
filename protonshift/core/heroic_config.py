@@ -1,15 +1,36 @@
-"""Heroic Games Launcher per-game config read/write via GamesConfig JSON."""
+"""Heroic Games Launcher per-game config read/write via GamesConfig JSON.
+
+A game's settings file is ``<heroic root>/GamesConfig/<appName>.json``, shaped
+``{"<appName>": {settings}, "version": "v0", "explicit": true}``. Heroic reads
+a game's settings as its own block over the global ``defaultSettings`` in
+``<heroic root>/config.json``, which in turn sit over Heroic's built-in
+defaults (``GameConfigV0.getSettings`` and ``GlobalConfig.getFactoryDefaults``
+upstream). A key missing from the game's block therefore means "the global
+default", not "off"; everything here that reports a setting reports it that
+way.
+
+Heroic keeps a game's settings in memory while it runs and rewrites the whole
+file on any change, so a write made here while Heroic is open can be lost.
+"""
 
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .fsutil import atomic_write_text
-from .heroic import resolve_heroic_root
+from .heroic import is_flatpak_root, resolve_heroic_root
 from .paths import sanitize_filename
+
+# The kinds of build ``wineVersion.type`` names (Heroic's WineInstallation).
+WINE_TYPES = frozenset({"wine", "proton", "crossover", "toolkit"})
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclass
@@ -21,21 +42,68 @@ class HeroicWineVersion:
 
 @dataclass
 class HeroicGameConfig:
+    """What the Heroic settings card shows: the values Heroic would use."""
+
     app_id: str
     exists: bool = False
     wine_prefix: str = ""
     wine_version: HeroicWineVersion = field(default_factory=HeroicWineVersion)
-    other_options: str = ""
-    enable_esync: bool = False
-    enable_fsync: bool = False
+    enable_esync: bool = True
+    enable_fsync: bool = True
     auto_install_dxvk: bool = True
-    auto_install_vkd3d: bool = False
+    auto_install_vkd3d: bool = True
     show_fps: bool = False
     show_mangohud: bool = False
     use_game_mode: bool = False
     nvidia_prime: bool = False
     saves_path: str = ""
     target_exe: str = ""
+
+
+@dataclass(frozen=True)
+class HeroicWine:
+    """One Wine or Proton build as Heroic stores it in ``wineVersion``.
+
+    ``type`` is one of ``WINE_TYPES``. Heroic only accepts a ``wine`` build
+    when its ``wineserver`` exists too, so that path is kept with it.
+    """
+
+    name: str
+    bin: str
+    type: str
+    wineserver: str = ""
+    lib: str = ""
+    lib32: str = ""
+
+
+@dataclass(frozen=True)
+class HeroicLaunchSettings:
+    """The settings that decide how Heroic launches a game, as Heroic sees them.
+
+    ``wine`` is the build the game runs with (its own, else Heroic's default);
+    ``own_wine`` is True when the game's own block names a build;
+    ``default_wine`` is the global default build. Either build is None when
+    no file names one (Heroic then picks one itself at run time).
+    ``exists`` is False when the game has no settings file: everything is then
+    Heroic's default.
+    """
+
+    env: tuple[tuple[str, str], ...]
+    wrappers: tuple[tuple[str, str], ...]
+    launcher_args: str
+    wine: HeroicWine | None
+    own_wine: bool
+    default_wine: HeroicWine | None
+    verbose_logs: bool
+    use_game_mode: bool
+    show_mangohud: bool
+    target_exe: str
+    wine_prefix: str
+    exists: bool
+
+
+class _Shape(Exception):
+    """A value in a settings file is not of the type Heroic writes there."""
 
 
 def _get_games_config_dir() -> Path | None:
@@ -49,29 +117,88 @@ def _config_file_for(app_id: str, cfg_dir: Path) -> Path:
     return cfg_dir / f"{sanitize_filename(app_id, fallback='unknown')}.json"
 
 
+def _factory_defaults(flatpak: bool) -> dict[str, Any]:
+    """Heroic's built-in Linux defaults for the keys read here.
+
+    From ``GlobalConfig.getFactoryDefaults`` upstream; ``showMangohud``,
+    ``launcherArgs`` and ``targetExe`` are not in it, so they are off/empty.
+    The default build is worked out by Heroic at run time, so it is absent.
+    """
+    return {
+        "autoInstallDxvk": True,
+        "autoInstallVkd3d": True,
+        "enableEsync": True,
+        "enableFsync": True,
+        "enviromentOptions": [],
+        "nvidiaPrime": False,
+        "showFps": False,
+        "showMangohud": False,
+        "useGameMode": flatpak,
+        "verboseLogs": True,
+        "wrapperOptions": [],
+    }
+
+
+def _load_json_strict(path: Path) -> object:
+    """Parsed JSON. Raises OSError or ValueError when it cannot be read."""
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _global_defaults(cfg_dir: Path) -> dict[str, Any] | None:
+    """Heroic's defaults for every game: built-in ones under ``config.json``'s
+    ``defaultSettings``. None when ``config.json`` exists and cannot be used
+    (Heroic would fail on it too)."""
+    root = cfg_dir.parent
+    merged = _factory_defaults(is_flatpak_root(root))
+    config_file = root / "config.json"
+    if not config_file.exists():
+        return merged
+    try:
+        data = _load_json_strict(config_file)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("defaultSettings"), dict):
+        return None
+    merged.update(data["defaultSettings"])
+    return merged
+
+
+def _read_game_file(app_id: str, cfg_dir: Path) -> tuple[bool, dict[str, Any] | None]:
+    """``(exists, block)`` for a game's file; ``block`` None when it is unusable.
+
+    A file without the game's key is read as an empty block, as Heroic does.
+    """
+    cfg_file = _config_file_for(app_id, cfg_dir)
+    if not cfg_file.exists():
+        return False, {}
+    try:
+        data = _load_json_strict(cfg_file)
+    except (OSError, ValueError):
+        return True, None
+    if not isinstance(data, dict):
+        return True, None
+    block = data.get(app_id, {})
+    return True, block if isinstance(block, dict) else None
+
+
 def _read_config_file(app_id: str) -> dict[str, Any] | None:
     cfg_dir = _get_games_config_dir()
     if not cfg_dir or not cfg_dir.exists():
         return None
-    cfg_file = _config_file_for(app_id, cfg_dir)
-    if not cfg_file.exists():
-        return None
-    try:
-        with open(cfg_file, encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict) and app_id in data:
-            nested = data[app_id]
-            # Heroic nests the real config under the app id; if that slot
-            # holds a non-dict we must not hand it to .get() callers.
-            return nested if isinstance(nested, dict) else None
-        if isinstance(data, dict):
-            return data
-    except (json.JSONDecodeError, OSError):
-        pass
-    return None
+    exists, block = _read_game_file(app_id, cfg_dir)
+    return block if exists else None
 
 
-def _write_config_file(app_id: str, config: dict[str, Any]) -> bool:
+def _write_config_file(
+    app_id: str, config: dict[str, Any], remove: Iterable[str] = ()
+) -> bool:
+    """Merge ``config`` into the game's block and drop the ``remove`` keys.
+
+    Every other key, in the block and around it, is kept. Fails closed: a
+    file that exists but does not parse, or whose game slot is not an
+    object, is left untouched and False is returned.
+    """
     cfg_dir = _get_games_config_dir()
     if not cfg_dir:
         return False
@@ -92,10 +219,13 @@ def _write_config_file(app_id: str, config: dict[str, Any]) -> bool:
             return False
         existing = loaded
 
-    if app_id in existing and isinstance(existing[app_id], dict):
-        existing[app_id].update(config)
-    else:
-        existing[app_id] = config
+    block = existing.get(app_id, {})
+    if not isinstance(block, dict):
+        return False
+    block.update(config)
+    for key in remove:
+        block.pop(key, None)
+    existing[app_id] = block
 
     try:
         atomic_write_text(cfg_file, json.dumps(existing, indent=2))
@@ -104,39 +234,258 @@ def _write_config_file(app_id: str, config: dict[str, Any]) -> bool:
         return False
 
 
-def get_heroic_game_config(app_id: str) -> HeroicGameConfig:
-    raw = _read_config_file(app_id)
-    if not raw:
-        return HeroicGameConfig(app_id=app_id, exists=False)
+# --------------------------------------------------------------------------- #
+# reading what Heroic would use
+# --------------------------------------------------------------------------- #
 
-    wv_raw = raw.get("wineVersion", {})
-    wine_version = HeroicWineVersion(
-        name=wv_raw.get("name", "") if isinstance(wv_raw, dict) else "",
-        bin=wv_raw.get("bin", "") if isinstance(wv_raw, dict) else "",
-        wine_type=wv_raw.get("type", "") if isinstance(wv_raw, dict) else "",
+def _str(value: object, default: str = "") -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise _Shape
+    return value
+
+
+def _bool(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise _Shape
+    return value
+
+
+def _wine(value: object) -> HeroicWine | None:
+    """A ``wineVersion`` value. ``{}`` (Heroic's "none") and a missing key are None."""
+    if value is None or value == {}:
+        return None
+    if not isinstance(value, dict):
+        raise _Shape
+    name, bin_, type_ = value.get("name"), value.get("bin"), value.get("type")
+    if not (isinstance(name, str) and isinstance(bin_, str) and type_ in WINE_TYPES):
+        raise _Shape
+    return HeroicWine(
+        name=name, bin=bin_, type=type_,
+        wineserver=_str(value.get("wineserver")),
+        lib=_str(value.get("lib")),
+        lib32=_str(value.get("lib32")),
     )
+
+
+def _env_list(value: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list):
+        raise _Shape
+    out: list[tuple[str, str]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise _Shape
+        key, val = entry.get("key"), entry.get("value")
+        if not isinstance(key, str) or not isinstance(val, str):
+            raise _Shape
+        out.append((key, val))
+    return tuple(out)
+
+
+def _wrapper_list(value: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list):
+        raise _Shape
+    out: list[tuple[str, str]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise _Shape
+        exe = entry.get("exe")
+        if not isinstance(exe, str):
+            raise _Shape
+        # Heroic reads a missing args as "" (``wrapperEntry.args ?? ''``).
+        out.append((exe, _str(entry.get("args"))))
+    return tuple(out)
+
+
+def _expand_home(path: str) -> str:
+    # Heroic replaces the first "~" in a game's prefix with the home folder.
+    return path.replace("~", str(Path.home()), 1) if "~" in path else path
+
+
+def read_launch_settings(app_id: str) -> HeroicLaunchSettings | None:
+    """The settings Heroic would launch this game with.
+
+    None when they cannot be known: Heroic is not found, or the game's file
+    or ``config.json`` exists but cannot be read or parsed, or a value has a
+    shape Heroic does not write (one bad entry in a list is enough). The
+    caller then says the settings could not be checked.
+    """
+    cfg_dir = _get_games_config_dir()
+    if cfg_dir is None:
+        return None
+    defaults = _global_defaults(cfg_dir)
+    if defaults is None:
+        return None
+    exists, block = _read_game_file(app_id, cfg_dir)
+    if block is None:
+        return None
+    merged = {**defaults, **block}
+    try:
+        return HeroicLaunchSettings(
+            env=_env_list(merged.get("enviromentOptions")),
+            wrappers=_wrapper_list(merged.get("wrapperOptions")),
+            launcher_args=_str(merged.get("launcherArgs")),
+            wine=_wine(merged.get("wineVersion")),
+            own_wine="wineVersion" in block,
+            default_wine=_wine(defaults.get("wineVersion")),
+            verbose_logs=_bool(merged.get("verboseLogs")),
+            use_game_mode=_bool(merged.get("useGameMode")),
+            show_mangohud=_bool(merged.get("showMangohud")),
+            target_exe=_str(merged.get("targetExe")),
+            wine_prefix=_expand_home(_str(merged.get("winePrefix"))),
+            exists=exists,
+        )
+    except _Shape:
+        return None
+
+
+def get_heroic_game_config(app_id: str) -> HeroicGameConfig:
+    """The settings card's view: each toggle as Heroic would use it.
+
+    Lenient where ``read_launch_settings`` is strict: a value of an odd type
+    is read for its truth, as Heroic's own code does, so the card still shows
+    something. ``exists`` is False when the game has no usable file.
+    """
+    cfg_dir = _get_games_config_dir()
+    if cfg_dir is None:
+        return HeroicGameConfig(app_id=app_id, exists=False)
+    defaults = _global_defaults(cfg_dir) or _factory_defaults(is_flatpak_root(cfg_dir.parent))
+    exists, block = (_read_game_file(app_id, cfg_dir) if cfg_dir.exists() else (False, {}))
+    usable = exists and block is not None
+    raw: dict[str, Any] = {**defaults, **(block if usable else {})}
+
+    wv_raw = raw.get("wineVersion")
+    if not isinstance(wv_raw, dict):
+        wv_raw = {}
+    wine_version = HeroicWineVersion(
+        name=str(wv_raw.get("name") or ""),
+        bin=str(wv_raw.get("bin") or ""),
+        wine_type=str(wv_raw.get("type") or ""),
+    )
+
+    def text(key: str) -> str:
+        value = raw.get(key)
+        return value if isinstance(value, str) else ""
 
     return HeroicGameConfig(
         app_id=app_id,
-        exists=True,
-        wine_prefix=raw.get("winePrefix", ""),
+        exists=usable,
+        wine_prefix=_expand_home(text("winePrefix")),
         wine_version=wine_version,
-        other_options=raw.get("otherOptions", ""),
-        enable_esync=bool(raw.get("enableEsync", False)),
-        enable_fsync=bool(raw.get("enableFsync", False)),
-        auto_install_dxvk=bool(raw.get("autoInstallDxvk", True)),
-        auto_install_vkd3d=bool(raw.get("autoInstallVkd3d", False)),
-        show_fps=bool(raw.get("showFps", False)),
-        show_mangohud=bool(raw.get("showMangohud", False)),
-        use_game_mode=bool(raw.get("useGameMode", False)),
-        nvidia_prime=bool(raw.get("nvidiaPrime", False)),
-        saves_path=raw.get("savesPath", ""),
-        target_exe=raw.get("targetExe", ""),
+        enable_esync=bool(raw.get("enableEsync")),
+        enable_fsync=bool(raw.get("enableFsync")),
+        auto_install_dxvk=bool(raw.get("autoInstallDxvk")),
+        auto_install_vkd3d=bool(raw.get("autoInstallVkd3d")),
+        show_fps=bool(raw.get("showFps")),
+        show_mangohud=bool(raw.get("showMangohud")),
+        use_game_mode=bool(raw.get("useGameMode")),
+        nvidia_prime=bool(raw.get("nvidiaPrime")),
+        saves_path=text("savesPath"),
+        target_exe=text("targetExe"),
     )
 
 
-def set_heroic_launch_options(app_id: str, options: str) -> bool:
-    return _write_config_file(app_id, {"otherOptions": options})
+# --------------------------------------------------------------------------- #
+# writing
+# --------------------------------------------------------------------------- #
+
+def _check_text(what: str, value: object) -> str:
+    """``value`` as a string with no control character or line break in it."""
+    if not isinstance(value, str):
+        raise ValueError(f"{what} must be text")  # noqa: TRY004 - one error type for every rejected input
+    for ch in value:
+        if unicodedata.category(ch) == "Cc" or ch in "\u2028\u2029":
+            raise ValueError(f"{what} contains a control character or line break")
+    return value
+
+
+def _validated_wine(wine: HeroicWine | Sequence[str]) -> HeroicWine:
+    if not isinstance(wine, HeroicWine):
+        if isinstance(wine, (str, bytes, Mapping)) or not 3 <= len(wine) <= 6:
+            raise ValueError("a build is (name, bin, type[, wineserver, lib, lib32])")
+        wine = HeroicWine(*wine)
+    for label in ("name", "bin", "type", "wineserver", "lib", "lib32"):
+        _check_text(f"build {label}", getattr(wine, label))
+    if wine.type not in WINE_TYPES:
+        raise ValueError(f"unknown build type: {wine.type!r}")
+    if not wine.bin:
+        raise ValueError("a build needs the path of its program")
+    return wine
+
+
+def _wine_value(wine: HeroicWine, current: object) -> dict[str, str]:
+    """The ``wineVersion`` object to store for ``wine``.
+
+    When the stored build is the same one (same name, program and type), the
+    stored object is kept and only updated, so a field this module does not
+    model survives.
+    """
+    value = {"bin": wine.bin, "name": wine.name, "type": wine.type}
+    for label in ("wineserver", "lib", "lib32"):
+        if getattr(wine, label):
+            value[label] = getattr(wine, label)
+    if isinstance(current, dict) and all(current.get(k) == value[k] for k in ("bin", "name", "type")):
+        return {**current, **value}
+    return value
+
+
+def write_launch_state(
+    app_id: str,
+    *,
+    env: Iterable[tuple[str, str]],
+    wrappers: Iterable[tuple[str, str]],
+    launcher_args: str,
+    wine: HeroicWine | Sequence[str] | None,
+) -> bool:
+    """Write the game's environment, wrappers, launcher arguments and build.
+
+    ``wine=None`` removes the game's own ``wineVersion`` so Heroic's default
+    build applies; a build writes it. Everything is checked before a byte is
+    written, raising ValueError: environment names must match
+    ``^[A-Za-z_][A-Za-z0-9_]*$`` and appear once, and no text may hold a NUL,
+    a line break or another control character. Heroic hands these values to
+    the game's process without a shell, but a variable or a wrapper still
+    decides what runs, and a line break would not survive a round trip.
+
+    Returns False when the file could not be read or written (it is then
+    unchanged); every key this does not write is kept.
+    """
+    env_entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for pair in env:
+        key, value = pair
+        _check_text("environment name", key)
+        if not _ENV_KEY_RE.match(key):
+            raise ValueError(f"not a valid environment name: {key!r}")
+        if key in seen:
+            raise ValueError(f"environment name set twice: {key}")
+        seen.add(key)
+        env_entries.append({"key": key, "value": _check_text(f"value of {key}", value)})
+
+    wrapper_entries: list[dict[str, str]] = []
+    for pair in wrappers:
+        exe, args = pair
+        wrapper_entries.append({
+            "exe": _check_text("wrapper program", exe),
+            "args": _check_text("wrapper arguments", args),
+        })
+
+    _check_text("launcher arguments", launcher_args)
+    build = None if wine is None else _validated_wine(wine)
+
+    patch: dict[str, Any] = {
+        "enviromentOptions": env_entries,
+        "wrapperOptions": wrapper_entries,
+        "launcherArgs": launcher_args,
+    }
+    remove: tuple[str, ...] = ()
+    if build is None:
+        remove = ("wineVersion",)
+    else:
+        current = _read_config_file(app_id) or {}
+        patch["wineVersion"] = _wine_value(build, current.get("wineVersion"))
+    return _write_config_file(app_id, patch, remove)
 
 
 def set_heroic_wine_version(app_id: str, name: str, bin_path: str, wine_type: str) -> bool:

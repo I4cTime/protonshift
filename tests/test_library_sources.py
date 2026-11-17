@@ -98,6 +98,47 @@ def test_heroic_corrupt_store_does_not_hide_others(heroic_root: Path) -> None:
     assert [g.app_id for g in heroic.discover_heroic_games()] == ["x1"]
 
 
+def test_heroic_gog_platform_from_installed_record(heroic_root: Path) -> None:
+    # gog_store/installed.json: "platform" is "windows", "osx" or "linux".
+    _write(heroic_root / "gog_store" / "installed.json", {"installed": [
+        {"appName": "100", "platform": "linux", "install_path": "/g/native", "is_dlc": False},
+        {"appName": "200", "platform": "windows", "install_path": "/g/win", "is_dlc": False},
+        {"appName": "300", "platform": "osx", "install_path": "/g/mac", "is_dlc": False},
+        {"appName": "400", "install_path": "/g/unknown", "is_dlc": False},
+        {"appName": "500", "platform": "amiga", "install_path": "/g/odd", "is_dlc": False},
+    ]})
+    _write(heroic_root / "GamesConfig" / "100.json", {"100": {"winePrefix": "/prefixes/default"}})
+    _write(heroic_root / "GamesConfig" / "200.json", {"200": {"winePrefix": "/prefixes/200"}})
+    games = {g.app_id: g for g in heroic.discover_heroic_games()}
+    assert games["100"].platform == "linux" and games["100"].is_native
+    assert games["100"].prefix_path is None  # a native game has no prefix
+    assert games["200"].platform == "windows" and games["200"].prefix_path == Path("/prefixes/200")
+    assert games["300"].platform == "mac" and not games["300"].is_native
+    assert games["400"].platform == "windows"  # no value: the default
+    assert games["500"].platform == "windows"  # a value we cannot read: the default
+
+
+def test_heroic_epic_platform_from_installed_record(heroic_root: Path) -> None:
+    # legendary's installed.json: "platform" is Windows, Win32, Mac, Android or iOS.
+    _write(heroic_root / "legendaryConfig" / "legendary" / "installed.json", {
+        "Win": {"title": "A", "install_path": "/g/a", "platform": "Windows"},
+        "W32": {"title": "B", "install_path": "/g/b", "platform": "Win32"},
+        "Mac": {"title": "C", "install_path": "/g/c", "platform": "Mac"},
+        "None": {"title": "D", "install_path": "/g/d"},
+    })
+    games = {g.app_id: g for g in heroic.discover_heroic_games()}
+    assert games["Win"].platform == "windows"
+    assert games["W32"].platform == "windows"
+    assert games["Mac"].platform == "mac"
+    assert games["None"].platform == "windows"
+    assert not any(g.is_native for g in games.values())  # Heroic runs every Epic game through Wine here
+
+
+def test_heroic_flatpak_root_is_recognised(tmp_path: Path) -> None:
+    assert heroic.is_flatpak_root(tmp_path / ".var" / "app" / heroic.HEROIC_FLATPAK_ID / "config" / "heroic")
+    assert not heroic.is_flatpak_root(tmp_path / ".config" / "heroic")
+
+
 # --- Lutris -----------------------------------------------------------------------
 
 

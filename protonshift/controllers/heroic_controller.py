@@ -132,7 +132,6 @@ class HeroicController(QObject):
             "showMangohud": cfg.show_mangohud,
             "useGameMode": cfg.use_game_mode,
             "nvidiaPrime": cfg.nvidia_prime,
-            "otherOptions": cfg.other_options,
         }
         versions = [
             {"name": v.name, "bin": v.bin, "type": v.wine_type}

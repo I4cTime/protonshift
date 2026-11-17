@@ -154,17 +154,25 @@ def heroic_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return cfg_dir
 
 
+def _launch_state(app_id: str = "game1", **over: object) -> bool:
+    args: dict = {"env": [("DXVK_HUD", "fps")], "wrappers": [("gamemoderun", "")],
+                  "launcher_args": "--skip", "wine": None}
+    args.update(over)
+    return heroic_config.write_launch_state(app_id, **args)
+
+
 def test_heroic_write_refuses_corrupt_file(heroic_dir: Path) -> None:
     cfg_file = heroic_dir / "game1.json"
     cfg_file.write_text("{ not json !!", encoding="utf-8")
-    assert heroic_config.set_heroic_launch_options("game1", "PROTON_LOG=1 %command%") is False
+    assert _launch_state() is False
     assert cfg_file.read_text(encoding="utf-8") == "{ not json !!"  # untouched
 
 
 def test_heroic_write_refuses_non_dict_top_level(heroic_dir: Path) -> None:
     cfg_file = heroic_dir / "game1.json"
     cfg_file.write_text("[1, 2, 3]", encoding="utf-8")
-    assert heroic_config.set_heroic_launch_options("game1", "x") is False
+    assert _launch_state() is False
+    assert cfg_file.read_text(encoding="utf-8") == "[1, 2, 3]"
 
 
 def test_heroic_write_preserves_other_settings(heroic_dir: Path) -> None:
@@ -173,12 +181,54 @@ def test_heroic_write_preserves_other_settings(heroic_dir: Path) -> None:
         json.dumps({"game1": {"winePrefix": "/p", "enableEsync": True}, "version": "v0"}),
         encoding="utf-8",
     )
-    assert heroic_config.set_heroic_launch_options("game1", "opts")
+    assert _launch_state()
     data = json.loads(cfg_file.read_text(encoding="utf-8"))
     assert data["game1"]["winePrefix"] == "/p"
     assert data["game1"]["enableEsync"] is True
-    assert data["game1"]["otherOptions"] == "opts"
+    assert data["game1"]["enviromentOptions"] == [{"key": "DXVK_HUD", "value": "fps"}]
     assert data["version"] == "v0"
+
+
+# The Heroic launch writer is a boundary like scb.conf's key check: environment
+# names and wrapper programs decide what runs when the game starts, so a bad
+# value is refused before a byte is written.
+@pytest.mark.parametrize("over", [
+    {"env": [("1BAD", "x")]},
+    {"env": [("BAD-NAME", "x")]},
+    {"env": [("A B", "x")]},
+    {"env": [("", "x")]},
+    {"env": [("LD_PRELOAD;rm", "x")]},
+    {"env": [("A", "1"), ("A", "2")]},
+    {"env": [("A", "x\ny")]},
+    {"env": [("A", "x\x00y")]},
+    {"env": [("A", "x\ry")]},
+    {"env": [("A", "x\u2028y")]},
+    {"env": [("A", "x\x1by")]},
+    {"env": [("A", 5)]},
+    {"wrappers": [("gamemoderun\n", "")]},
+    {"wrappers": [("strace", "-f\x00")]},
+    {"wrappers": [("strace", "a\tb")]},
+    {"launcher_args": "--a\n--b"},
+    {"wine": ("GE", "/p/proton\n", "proton")},
+    {"wine": ("GE", "/p/proton", "shell")},
+    {"wine": ("GE", "", "proton")},
+    {"wine": ("GE", "/p/proton")},
+    {"wine": {"name": "GE", "bin": "/p", "type": "proton"}},
+    {"wine": ("GE\x7f", "/p/proton", "proton")},
+])
+def test_heroic_launch_writer_rejects_before_writing(heroic_dir: Path, over: dict) -> None:
+    cfg_file = heroic_dir / "game1.json"
+    before = json.dumps({"game1": {"launcherArgs": "keep"}, "version": "v0"})
+    cfg_file.write_text(before, encoding="utf-8")
+    with pytest.raises(ValueError):
+        _launch_state(**over)
+    assert cfg_file.read_text(encoding="utf-8") == before
+
+
+def test_heroic_launch_writer_rejects_without_creating_a_file(heroic_dir: Path) -> None:
+    with pytest.raises(ValueError):
+        _launch_state("game2", env=[("1BAD", "x")])
+    assert not (heroic_dir / "game2.json").exists()
 
 
 def test_heroic_read_non_dict_app_slot(heroic_dir: Path) -> None:
