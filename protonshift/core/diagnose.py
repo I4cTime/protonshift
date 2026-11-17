@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -775,6 +774,10 @@ class Machine:
     host_root: Path = steam.FLATPAK_HOST_ROOT  # where the host's /usr is seen from the sandbox
     _later: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
+    def path_state(self, path: Path) -> bool | None:
+        """:func:`path_state` on this machine, in the shape the launcher checks take."""
+        return path_state(path, self)
+
     def lutris_game(self, slug: str) -> LutrisGame | None:
         """The Lutris game with this slug; Lutris's list is read once, when first needed."""
         games = self.lutris_games
@@ -845,8 +848,6 @@ def _game_rows(install: Path | None, prefix: Path | None) -> list[Check]:
 
 # What --filesystem=host-os shows of the host under /run/host.
 _HOST_OS_DIRS = frozenset({"usr", "bin", "sbin", "lib", "lib32", "lib64"})
-# What a Flatpak Heroic sees from its own runtime (heroic_check's sandbox folders).
-_HEROIC_SANDBOX_DIRS = frozenset({"usr", "app", "bin", "sbin", "lib", "lib32", "lib64", "etc"})
 
 
 def host_view(path: str | Path, machine: Machine) -> Path | None:
@@ -872,27 +873,20 @@ def host_view(path: str | Path, machine: Machine) -> Path | None:
     return p if _quiet(p.exists, False) else None
 
 
-def _host_text(text: str, machine: Machine) -> str:
-    """A finding's text with the sandbox's view of host paths put back as the user knows them."""
-    if not machine.sandboxed:
-        return text
-    return text.replace(str(machine.host_root) + "/", "/")
+def path_state(path: str | Path, machine: Machine) -> bool | None:
+    """For the launcher checks: True when the host path is there, False when gone, None when it can't be told.
 
-
-def _unchecked(fid: str, title: str, detail: str) -> dict[str, Any]:
-    return launch_check.finding("info", title, detail, id=fid)
-
-
-def _blind(rows: list[dict[str, Any]], ids: Iterable[str], replacement: dict[str, Any]) -> list[dict[str, Any]]:
-    """``rows`` with those whose id starts with one of ``ids`` replaced by one "could not check" row."""
-    starts = tuple(ids)
-    kept = [r for r in rows if not str(r.get("id", "")).startswith(starts)]
-    if len(kept) == len(rows):
-        return rows
-    return [*kept, replacement]
-
-
-_SANDBOX_SEES_NOT = "ProtonShift runs as a Flatpak, and its sandbox cannot see {what}, so this could not be checked."
+    Outside ProtonShift's Flatpak this tests the path as given. Inside it,
+    through :func:`host_view`: a path the sandbox cannot see is None, so a
+    check says it could not check, never that something is gone.
+    """
+    seen = host_view(path, machine)
+    if seen is None:
+        return None
+    try:
+        return seen.exists()
+    except (OSError, ValueError):
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -1053,98 +1047,16 @@ def _collect_steam(ref: GameRef, machine: Machine) -> Report:
     )
 
 
-def _heroic_view(
-    settings: heroic_config.HeroicLaunchSettings | None, install: Path | None, machine: Machine,
-) -> tuple[heroic_config.HeroicLaunchSettings | None, Path | None, list[tuple[tuple[str, ...], dict[str, Any]]]]:
-    """The settings and install folder as ProtonShift can test them, and what it cannot test.
-
-    Outside a Flatpak nothing changes. Inside ProtonShift's Flatpak a build or
-    wrapper under /usr is tested under /run/host; a wrapper ProtonShift cannot
-    see becomes relative, which ``check_heroic`` reports as could not check;
-    a build or install folder it cannot see is listed, so its findings are
-    replaced with a could-not-check row.
-    """
-    blind: list[tuple[tuple[str, ...], dict[str, Any]]] = []
-    if not machine.sandboxed:
-        return settings, install, blind
-
-    def own(value: str) -> bool:
-        # A Flatpak Heroic's /usr is its own runtime's: check_heroic says it could not check those.
-        parts = Path(value).parts
-        return machine.heroic_flatpak and len(parts) > 1 and parts[1] in _HEROIC_SANDBOX_DIRS
-
-    if install is not None:
-        seen = host_view(install, machine)
-        if seen is None:
-            blind.append((("heroic-install-",), _unchecked(
-                "heroic-install-unchecked", "Could not check the game's folder",
-                _SANDBOX_SEES_NOT.format(what=str(install)))))
-        install = seen
-    if settings is None:
-        return settings, install, blind
-
-    def wine_view(wine: heroic_config.HeroicWine | None) -> heroic_config.HeroicWine | None:
-        if wine is None:
-            return None
-        paths = {}
-        for label in ("bin", "wineserver"):
-            value = getattr(wine, label)
-            if not value or own(value):
-                continue
-            seen = host_view(value, machine)
-            if seen is None:
-                return None
-            paths[label] = str(seen)
-        return heroic_config.HeroicWine(wine.name, paths.get("bin", wine.bin), wine.type,
-                                        paths.get("wineserver", wine.wineserver), wine.lib, wine.lib32)
-
-    wine = wine_view(settings.wine)
-    if settings.wine is not None and wine is None:
-        kind = "Proton" if settings.wine.type == "proton" else "Wine"
-        blind.append((("heroic-wine-",), _unchecked(
-            "heroic-wine-unchecked", f"Could not check the {kind} build: {settings.wine.name}",
-            _SANDBOX_SEES_NOT.format(what="the folder this build is in"))))
-        wine = settings.wine
-    default = wine_view(settings.default_wine) or settings.default_wine
-    wrappers = []
-    for exe, args in settings.wrappers:
-        name = exe.strip()
-        if name.startswith("/") and not own(name):
-            seen = host_view(name, machine)
-            # A relative path is one check_heroic says it could not check.
-            name = str(seen) if seen is not None else "./" + name.rsplit("/", 1)[-1]
-        wrappers.append((name, args))
-    return (heroic_config.HeroicLaunchSettings(
-        env=settings.env, wrappers=tuple(wrappers), launcher_args=settings.launcher_args, wine=wine,
-        own_wine=settings.own_wine, default_wine=default, verbose_logs=settings.verbose_logs,
-        use_game_mode=settings.use_game_mode, show_mangohud=settings.show_mangohud,
-        target_exe=settings.target_exe, wine_prefix=settings.wine_prefix, exists=settings.exists,
-    ), install, blind)
-
-
-def _sandbox_rows(
-    rows: list[dict[str, Any]], blind: list[tuple[tuple[str, ...], dict[str, Any]]], machine: Machine,
-) -> list[dict[str, Any]]:
-    for ids, replacement in blind:
-        rows = _blind(rows, ids, replacement)
-    if machine.sandboxed:
-        rows = [{**r, **{k: _host_text(r[k], machine) for k in ("title", "detail", "fix") if isinstance(r.get(k), str)}}
-                for r in rows]
-    return rows
-
-
 def _collect_heroic(ref: GameRef, machine: Machine) -> Report:
     app_id = ref.app_id
     native = ref.native
     install = _path(ref.install_path)
     prefix = _path(ref.prefix_path)
     settings = _quiet(lambda: heroic_config.read_launch_settings(app_id), None)
-    shown_settings, shown_install, blind = _heroic_view(settings, install, machine)
     rows = _quiet(lambda: heroic_check.check_heroic(
-        settings=shown_settings, install_path=shown_install, is_native=native,
-        flatpak=machine.heroic_flatpak, tool_exists=machine.tool_exists,
+        settings=settings, install_path=install, is_native=native, flatpak=machine.heroic_flatpak,
+        tool_exists=machine.tool_exists, path_state=machine.path_state,
     ), [])
-    rows = _sandbox_rows(rows, blind, machine)
 
     wine = settings.wine if settings is not None else None
     runner = "" if native or wine is None else {"proton": "proton", "wine": "wine"}.get(wine.type, "")
@@ -1207,69 +1119,6 @@ def _collect_heroic(ref: GameRef, machine: Machine) -> Report:
     )
 
 
-def _under_home(path: Path) -> bool:
-    home = Path.home()
-    return path == home or home in path.parents
-
-
-def _lutris_blind(game: LutrisGame, config: lutris_config.LutrisConfig | None,
-                  machine: Machine) -> list[tuple[tuple[str, ...], dict[str, Any]]]:
-    """Inside ProtonShift's Flatpak: the Lutris findings that rest on a place the sandbox cannot see.
-
-    ``check_lutris`` tests system paths (``/usr/lib/wine-*``, ``/opt/wine-*``,
-    umu in ``/usr/share``) as given, and the sandbox has its own of those, so
-    any verdict about a path outside the home folder becomes could not check.
-    """
-    if not machine.sandboxed:
-        return []
-    out: list[tuple[tuple[str, ...], dict[str, Any]]] = []
-
-    def outside(text: str) -> bool:
-        p = Path(os.path.expanduser(text))
-        return p.is_absolute() and not _under_home(p)
-
-    directory = game.directory
-    if directory and outside(directory):
-        out.append((("lutris-folder-",), _unchecked(
-            "lutris-folder-unchecked", "Could not check the game folder", _SANDBOX_SEES_NOT.format(what=directory))))
-    if config is None:
-        return out
-    exe = config.exe.strip()
-    if exe and (outside(exe) or (not Path(os.path.expanduser(exe)).is_absolute() and directory and outside(directory))):
-        out.append((("lutris-exe-",), _unchecked(
-            "lutris-exe-unchecked", "Could not check the game's program", _SANDBOX_SEES_NOT.format(what=exe))))
-    if game.runner == "wine":
-        out.append((("lutris-wine-gone",), _unchecked(
-            "lutris-wine-unchecked", f"Could not check the Wine build: {config.wine_version or 'the default'}",
-            _SANDBOX_SEES_NOT.format(what="every folder Lutris finds Wine builds in"))))
-        version = config.wine_version
-        system = version in lutris_check.SYSTEM_WINE_PATHS or (version.startswith("System ") and "/" not in version)
-        custom = version == "custom" and outside(config.custom_wine_path)
-        if system or custom:
-            out.append((("lutris-wine-ok",), _unchecked(
-                "lutris-wine-unchecked", f"Could not check the Wine build: {version}",
-                _SANDBOX_SEES_NOT.format(what="where this build is installed"))))
-        out.append((("lutris-umu-missing",), _unchecked(
-            "lutris-umu-unchecked", "Could not check for umu",
-            _SANDBOX_SEES_NOT.format(what="every folder Lutris looks for umu in"))))
-        if config.prefix and outside(config.prefix):
-            ids = ("lutris-prefix-ok", "lutris-prefix-none", "lutris-prefix-broken-link")
-            out.append((ids, _unchecked(
-                "lutris-prefix-unchecked", "Could not check the Wine prefix",
-                _SANDBOX_SEES_NOT.format(what=config.prefix))))
-    command = config.prefix_command.strip()
-    if command:
-        try:
-            first = shlex.split(os.path.expandvars(command))[0]
-        except (ValueError, IndexError):
-            first = ""
-        if "/" in first and outside(first):
-            out.append((("lutris-prefix-command-ok", "lutris-prefix-command-missing"), _unchecked(
-                "lutris-prefix-command-unchecked", "Could not check the command prefix",
-                _SANDBOX_SEES_NOT.format(what=first))))
-    return out
-
-
 def _lutris_unknown(ref: GameRef, machine: Machine, reason: str, findings: list[Finding]) -> Report:
     return Report(
         app_id=ref.app_id, findings=findings, summary=summarize(findings), state=None, can_apply=False,
@@ -1293,7 +1142,8 @@ def _collect_lutris(ref: GameRef, machine: Machine) -> Report:
     )
     if not lutris_check.covered(game.runner):
         # Only what check_lutris says about it: Diagnose does not look further.
-        rows = _quiet(lambda: lutris_check.check_lutris(game=game, config=None, tool_exists=machine.tool_exists), [])
+        rows = _quiet(lambda: lutris_check.check_lutris(
+            game=game, config=None, tool_exists=machine.tool_exists, path_state=machine.path_state), [])
         findings = diagnose(facts, rules=[], launch_findings=rows, checks=[])
         reason = f"Diagnose does not cover {game.runner} games" if game.runner else \
             "Diagnose does not cover games without a runner"
@@ -1302,9 +1152,8 @@ def _collect_lutris(ref: GameRef, machine: Machine) -> Report:
     config = _quiet(lambda: lutris_config.merged_config(game), None)
     dirs = list(machine.lutris_proton_dirs) if machine.lutris_proton_dirs is not None else None
     rows = _quiet(lambda: lutris_check.check_lutris(
-        game=game, config=config, tool_exists=machine.tool_exists, proton_dirs=dirs,
+        game=game, config=config, tool_exists=machine.tool_exists, proton_dirs=dirs, path_state=machine.path_state,
     ), [])
-    rows = _sandbox_rows(rows, _lutris_blind(game, config, machine), machine)
     install = _path(ref.install_path) or game.install_path or (Path(game.directory).expanduser()
                                                                if game.directory else None)
     prefix = _path(ref.prefix_path) or game.prefix_path

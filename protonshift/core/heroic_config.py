@@ -430,6 +430,11 @@ def _wine_value(wine: HeroicWine, current: object) -> dict[str, str]:
     return value
 
 
+# The parts of a game's launch settings write_launch_state can write, and their keys.
+LAUNCH_PARTS = {"env": "enviromentOptions", "wrappers": "wrapperOptions", "launcher_args": "launcherArgs",
+                "wine": "wineVersion"}
+
+
 def write_launch_state(
     app_id: str,
     *,
@@ -437,10 +442,14 @@ def write_launch_state(
     wrappers: Iterable[tuple[str, str]],
     launcher_args: str,
     wine: HeroicWine | Sequence[str] | None,
+    parts: Iterable[str] | None = None,
 ) -> bool:
     """Write the game's environment, wrappers, launcher arguments and build.
 
-    ``wine=None`` removes the game's own ``wineVersion`` so Heroic's default
+    ``parts`` names which of them to write (keys of :data:`LAUNCH_PARTS`);
+    None writes all four. A part not named is left in the file exactly as it
+    is, so a setting the game takes from Heroic's global defaults stays
+    inherited. ``wine=None`` removes the game's own ``wineVersion`` so Heroic's default
     build applies; a build writes it. Everything is checked before a byte is
     written, raising ValueError: environment names must match
     ``^[A-Za-z_][A-Za-z0-9_]*$`` and appear once, and no text may hold a NUL,
@@ -473,18 +482,20 @@ def write_launch_state(
 
     _check_text("launcher arguments", launcher_args)
     build = None if wine is None else _validated_wine(wine)
+    chosen = set(LAUNCH_PARTS) if parts is None else set(parts)
+    unknown = chosen - set(LAUNCH_PARTS)
+    if unknown:
+        raise ValueError(f"not a part of the launch settings: {sorted(unknown)}")
 
-    patch: dict[str, Any] = {
-        "enviromentOptions": env_entries,
-        "wrapperOptions": wrapper_entries,
-        "launcherArgs": launcher_args,
-    }
+    full: dict[str, Any] = {"env": env_entries, "wrappers": wrapper_entries, "launcher_args": launcher_args}
+    patch = {LAUNCH_PARTS[name]: value for name, value in full.items() if name in chosen}
     remove: tuple[str, ...] = ()
-    if build is None:
-        remove = ("wineVersion",)
-    else:
-        current = _read_config_file(app_id) or {}
-        patch["wineVersion"] = _wine_value(build, current.get("wineVersion"))
+    if "wine" in chosen:
+        if build is None:
+            remove = ("wineVersion",)
+        else:
+            current = _read_config_file(app_id) or {}
+            patch["wineVersion"] = _wine_value(build, current.get("wineVersion"))
     return _write_config_file(app_id, patch, remove)
 
 

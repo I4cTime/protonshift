@@ -10,6 +10,11 @@ Lutris keeps no log of a game's last run, so the fix pack's rules are not
 matched; a Lutris diagnosis covers the settings only. Every rule below follows
 Lutris 0.5.22's own code (cited at each check); a check whose answer depends on
 what a Flatpak Lutris sees inside its sandbox says it could not check.
+
+Every test of whether a build, program or folder is there goes through
+``path_state`` (True there, False gone, None cannot tell). The default tests
+the path as given; Diagnose passes one that knows ProtonShift's own Flatpak.
+None always becomes "could not check", never "gone".
 """
 
 from __future__ import annotations
@@ -48,6 +53,17 @@ SANDBOX_DIRS = tuple(Path(p) for p in (
 _ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 _CONFIGURE = "In Lutris, right-click the game and choose Configure"
+_UNSEEN = "can't be seen from where ProtonShift runs, so ProtonShift can't tell whether it is there."
+
+PathState = Callable[[Path], "bool | None"]
+
+
+def exists_state(path: Path) -> bool | None:
+    """The default ``path_state``: whether ``path`` exists as given; None when that cannot be read."""
+    try:
+        return path.exists()
+    except (OSError, ValueError):
+        return None
 
 
 def covered(runner: str) -> bool:
@@ -59,20 +75,23 @@ def _in_sandbox_dirs(path: Path) -> bool:
     return any(path == d or d in path.parents for d in SANDBOX_DIRS)
 
 
-def _seen(path: Path, flatpak: bool) -> bool | None:
+def _seen(path: Path, flatpak: bool, path_state: PathState = exists_state) -> bool | None:
     """Whether Lutris would find ``path``; None when the host can't tell."""
     if not path.is_absolute() or (flatpak and _in_sandbox_dirs(path)):
         return None
-    try:
-        return path.exists()
-    except OSError:
-        return None
+    return path_state(path)
 
 
-def _exists_any_case(path: Path) -> bool:
+def _sandbox_hides(path: Path | None, flatpak: bool) -> bool:
+    """Whether a could-not-check for ``path`` is because of a Flatpak Lutris's sandbox."""
+    return path is not None and flatpak and _in_sandbox_dirs(path)
+
+
+def _exists_any_case(path: Path, path_state: PathState = exists_state) -> bool | None:
     """``path`` exists, matching each part without case as Lutris's ``fix_path_case`` does for Wine games."""
-    if path.exists():
-        return True
+    state = path_state(path)
+    if state is not False:
+        return state
     current = Path(path.anchor)
     for part in path.parts[1:]:
         nxt = current / part
@@ -85,28 +104,33 @@ def _exists_any_case(path: Path) -> bool:
             if match is not None:
                 nxt = current / match
         current = nxt
-    return current.exists()
+    return path_state(current) is True
 
 
-def _umu_state(game: LutrisGame, tool_exists: Callable[[str], bool]) -> bool | None:
+def _umu_state(game: LutrisGame, tool_exists: Callable[[str], bool],
+               path_state: PathState = exists_state) -> bool | None:
     """Whether umu, which Lutris runs every Proton build through, is there (proton.get_umu_path)."""
     if game.install is None:
         return None
-    if any(p.exists() for p in game.install.umu_candidates()):
+    states = [path_state(p) for p in game.install.umu_candidates()]
+    if True in states:
         return True
     if game.is_flatpak:
         return None  # it may be inside the sandbox (/app/share/umu or the sandbox's PATH)
-    return bool(tool_exists("umu-run"))
+    if tool_exists("umu-run"):
+        return True
+    return None if None in states else False
 
 
 def _folder_rows(directory: Path | None, state: bool | None, exe_target: Path | None,
-                 exe_relative: bool, exe_known: bool) -> list[dict[str, Any]]:
+                 exe_relative: bool, exe_known: bool, flatpak: bool = True) -> list[dict[str, Any]]:
     if directory is None:
         return []
     if state is None:
         return [finding(
             "info", "Could not check the game folder",
-            f"{directory} is in a place a Flatpak Lutris sees through its sandbox, which ProtonShift can't look into.",
+            (f"{directory} is in a place a Flatpak Lutris sees through its sandbox, which ProtonShift can't look into."
+             if _sandbox_hides(directory, flatpak) else f"{directory} {_UNSEEN}"),
             id="lutris-folder-unchecked",
         )]
     if state:
@@ -137,7 +161,8 @@ def _folder_rows(directory: Path | None, state: bool | None, exe_target: Path | 
 
 
 def _exe_rows(game: LutrisGame, config: LutrisConfig, directory: Path | None,
-              tool_exists: Callable[[str], bool]) -> tuple[list[dict[str, Any]], Path | None, bool]:
+              tool_exists: Callable[[str], bool],
+              path_state: PathState = exists_state) -> tuple[list[dict[str, Any]], Path | None, bool]:
     """Findings about ``game: exe``, plus where it resolves and whether it is relative to the folder.
 
     Wine: runners/wine.py ``game_exe`` (relative to the game folder, case fixed);
@@ -184,7 +209,10 @@ def _exe_rows(game: LutrisGame, config: LutrisConfig, directory: Path | None,
         return [unchecked], None, False
     if flatpak and _in_sandbox_dirs(target):
         return [unchecked], target, relative
-    exists = _exists_any_case(target) if game.runner == "wine" else target.exists()
+    exists = _exists_any_case(target, path_state) if game.runner == "wine" else path_state(target)
+    if exists is None:
+        return [finding("info", "Could not check the game's program", f"{target} {_UNSEEN}",
+                        id="lutris-exe-unchecked")], target, relative
     if not exists:
         return [finding(
             "error", "The game's program is missing",
@@ -208,7 +236,7 @@ def _exe_rows(game: LutrisGame, config: LutrisConfig, directory: Path | None,
 
 
 def _wine_rows(game: LutrisGame, config: LutrisConfig, tool_exists: Callable[[str], bool],
-               proton_dirs: Sequence[Path] | None) -> list[dict[str, Any]]:
+               proton_dirs: Sequence[Path] | None, path_state: PathState = exists_state) -> list[dict[str, Any]]:
     """The Wine build, umu, and the 32-bit rule.
 
     runners/wine.py ``read_version_from_config`` and ``get_executable``: a build
@@ -220,7 +248,7 @@ def _wine_rows(game: LutrisGame, config: LutrisConfig, tool_exists: Callable[[st
     flatpak = game.is_flatpak
     install = game.install
     version = config.wine_version
-    umu = _umu_state(game, tool_exists)
+    umu = _umu_state(game, tool_exists, path_state)
     runtime_updates = install.runtime_updates if install else True
     out: list[dict[str, Any]] = []
     pick = f"{_CONFIGURE}, Runner options, Wine version"
@@ -242,35 +270,47 @@ def _wine_rows(game: LutrisGame, config: LutrisConfig, tool_exists: Callable[[st
                 id="lutris-wine-custom-empty",
             )]
         label = path
-        state = _seen(Path(path), flatpak)
+        state = _seen(Path(path), flatpak, path_state)
         if state:
             uses_proton = False
         elif not Path(path).is_absolute():
             why_unchecked = "the path is relative, so it depends on where Lutris runs."
+        elif state is None and not _sandbox_hides(Path(path), flatpak):
+            why_unchecked = f"it {_UNSEEN}"
     elif version == "system":
         state = None if flatpak else bool(tool_exists("wine"))
         uses_proton = False if state else None
     elif version in SYSTEM_WINE_PATHS or (version.startswith("System ") and "/" not in version):
         path = (Path(SYSTEM_WINE_PATHS[version]) if version in SYSTEM_WINE_PATHS
                 else SYSTEM_WINE_LIB / version[len("System "):] / "bin" / "wine")
-        state = _seen(path, flatpak)
+        state = _seen(path, flatpak, path_state)
         uses_proton = False if state else None
+        if state is None and not _sandbox_hides(path, flatpak):
+            why_unchecked = f"it {_UNSEEN}"
     elif install is None or "/" in version or version in (".", ".."):
         state = None
         why_unchecked = "ProtonShift doesn't know where this Lutris keeps its Wine builds."
     else:
         own = install.wine_dir / version
-        if (own / "proton").is_file():
+        own_proton, own_wine = path_state(own / "proton"), path_state(own / "bin" / "wine")
+        if own_proton:
             proton_dir, state = own, True
-        elif (own / "bin" / "wine").exists():
+        elif own_wine:
             state, uses_proton = True, False
+        elif own_proton is None or own_wine is None:
+            state = None
+            why_unchecked = f"Lutris's Wine folder {_UNSEEN}"
         elif proton_dirs is None:
             state = None
             why_unchecked = "Steam's library list couldn't be read, and the build may be in a Steam library."
         else:
-            found = next((d / sub / version for d in proton_dirs for sub in ("common", "")
-                          if (d / sub / version / "proton").is_file()), None)
-            if found is None:
+            looked = [(d / sub / version, path_state(d / sub / version / "proton"))
+                      for d in proton_dirs for sub in ("common", "")]
+            found = next((where for where, there in looked if there), None)
+            if found is None and any(there is None for _, there in looked):
+                state = None
+                why_unchecked = f"a Steam folder Lutris looks in {_UNSEEN}"
+            elif found is None:
                 state = False
             elif flatpak:
                 state = None
@@ -298,9 +338,14 @@ def _wine_rows(game: LutrisGame, config: LutrisConfig, tool_exists: Callable[[st
             id="lutris-wine-gone",
         ))
     elif proton_dir is not None and umu:
-        wine = next((proton_dir / sub / "bin" / "wine" for sub in ("dist", "files")
-                     if (proton_dir / sub / "bin" / "wine").exists()), None)
+        inside = [path_state(proton_dir / sub / "bin" / "wine") for sub in ("dist", "files")]
+        wine = True if True in inside else (None if None in inside else False)
         if wine is None:
+            out.append(finding(
+                "info", f"Could not check the Wine build: {label}", f"Its folder {proton_dir} {_UNSEEN}",
+                id="lutris-wine-unchecked",
+            ))
+        elif not wine:
             out.append(finding(
                 "error", f"The Proton build is incomplete: {label}",
                 f"{proton_dir} has no wine program in dist/bin or files/bin, and Lutris stops with an error "
@@ -347,7 +392,8 @@ def _wine_rows(game: LutrisGame, config: LutrisConfig, tool_exists: Callable[[st
     return out
 
 
-def _prefix_rows(game: LutrisGame, config: LutrisConfig) -> list[dict[str, Any]]:
+def _prefix_rows(game: LutrisGame, config: LutrisConfig,
+                 path_state: PathState = exists_state) -> list[dict[str, Any]]:
     """runners/wine.py ``prefix_path`` and ``prelaunch``: Lutris creates a missing prefix, but a broken link stops it."""
     where = f"{_CONFIGURE}, Game options, Wine prefix."
     if not config.prefix:
@@ -359,20 +405,24 @@ def _prefix_rows(game: LutrisGame, config: LutrisConfig) -> list[dict[str, Any]]
             id="lutris-prefix-unset",
         )]
     prefix = Path(os.path.expanduser(config.prefix))
-    if _seen(prefix, game.is_flatpak) is None:
+    there = _seen(prefix, game.is_flatpak, path_state)
+    registry = path_state(prefix / "user.reg") if there is not None else None
+    if there is None or registry is None:
+        hidden = not prefix.is_absolute() or _sandbox_hides(prefix, game.is_flatpak)
         return [finding(
             "info", "Could not check the Wine prefix",
-            f"{config.prefix} is relative or in a place a Flatpak Lutris sees through its sandbox.",
+            f"{config.prefix} is relative or in a place a Flatpak Lutris sees through its sandbox."
+            if hidden else f"{config.prefix} {_UNSEEN}",
             id="lutris-prefix-unchecked",
         )]
-    if prefix.is_symlink() and not prefix.exists():
+    if not there and prefix.is_symlink():
         return [finding(
             "error", "The Wine prefix is a broken link",
             f"{prefix} points to a folder that isn't there, and Lutris stops before starting the game.",
             f"Point the link at the right folder, or choose another prefix: {where}",
             id="lutris-prefix-broken-link",
         )]
-    if (prefix / "user.reg").exists():
+    if registry:
         return [finding("ok", "Wine prefix exists", str(prefix), id="lutris-prefix-ok")]
     return [finding(
         "info", "No Wine prefix yet",
@@ -381,8 +431,8 @@ def _prefix_rows(game: LutrisGame, config: LutrisConfig) -> list[dict[str, Any]]
     )]
 
 
-def _prefix_command_rows(game: LutrisGame, config: LutrisConfig,
-                         tool_exists: Callable[[str], bool]) -> list[dict[str, Any]]:
+def _prefix_command_rows(game: LutrisGame, config: LutrisConfig, tool_exists: Callable[[str], bool],
+                         path_state: PathState = exists_state) -> list[dict[str, Any]]:
     """runner_interpreter.get_launch_parameters: ``shlex.split(os.path.expandvars(...))`` in front
     of the command, which the lutris-wrapper script starts with Popen, no shell."""
     cmd = config.prefix_command
@@ -421,7 +471,7 @@ def _prefix_command_rows(game: LutrisGame, config: LutrisConfig,
             id="lutris-prefix-command-unchecked",
         )]
     if "/" in first:
-        state = _seen(Path(first), game.is_flatpak)
+        state = _seen(Path(first), game.is_flatpak, path_state)
     else:
         state = None if game.is_flatpak else bool(tool_exists(first))
     if state is None:
@@ -448,6 +498,7 @@ def check_lutris(
     config: LutrisConfig | None,
     tool_exists: Callable[[str], bool],
     proton_dirs: Sequence[Path] | None = None,
+    path_state: PathState = exists_state,
 ) -> list[dict[str, Any]]:
     """All findings for one Lutris game, most serious first.
 
@@ -455,7 +506,8 @@ def check_lutris(
     settings couldn't be read with certainty. ``proton_dirs`` is
     ``lutris.proton_search_dirs()``; None means a Proton build that isn't in
     Lutris's own Wine folder can't be called gone. ``tool_exists`` tells
-    whether a command is on the host's PATH.
+    whether a command is on the host's PATH; ``path_state`` whether a path
+    is there (see the module docstring).
     """
     if not covered(game.runner):
         what = f"the {game.runner} runner" if game.runner else "a runner Lutris didn't record"
@@ -468,7 +520,7 @@ def check_lutris(
 
     out: list[dict[str, Any]] = []
     directory = Path(game.directory).expanduser() if game.directory else None
-    folder_state = _seen(directory, game.is_flatpak) if directory is not None else None
+    folder_state = _seen(directory, game.is_flatpak, path_state) if directory is not None else None
 
     if config is None:
         out.append(finding(
@@ -477,7 +529,7 @@ def check_lutris(
             "so the program, Wine build, prefix and command prefix were not checked.",
             id="lutris-settings-unchecked",
         ))
-        out += _folder_rows(directory, folder_state, None, False, False)
+        out += _folder_rows(directory, folder_state, None, False, False, game.is_flatpak)
     elif not config.game_file_found:
         out.append(finding(
             "error", "Lutris has no settings file for this game",
@@ -485,19 +537,19 @@ def check_lutris(
             "Reinstall the game in Lutris, or add it again with its program.",
             id="lutris-settings-missing",
         ))
-        out += _folder_rows(directory, folder_state, None, False, False)
+        out += _folder_rows(directory, folder_state, None, False, False, game.is_flatpak)
     else:
-        exe_rows, target, relative = _exe_rows(game, config, directory, tool_exists)
+        exe_rows, target, relative = _exe_rows(game, config, directory, tool_exists, path_state)
         exe_known = target is not None and exe_rows[0]["level"] in ("ok", "error")
-        folder_rows = _folder_rows(directory, folder_state, target, relative, exe_known)
+        folder_rows = _folder_rows(directory, folder_state, target, relative, exe_known, game.is_flatpak)
         out += folder_rows
         folder_gone = any(f["id"] == "lutris-folder-missing" and f["level"] == "error" for f in folder_rows)
         if not (folder_gone and exe_rows[0]["id"] == "lutris-exe-missing"):
             out += exe_rows  # a program inside a missing folder is the folder's finding
         if game.runner == "wine":
-            out += _wine_rows(game, config, tool_exists, proton_dirs)
-            out += _prefix_rows(game, config)
-        out += _prefix_command_rows(game, config, tool_exists)
+            out += _wine_rows(game, config, tool_exists, proton_dirs, path_state)
+            out += _prefix_rows(game, config, path_state)
+        out += _prefix_command_rows(game, config, tool_exists, path_state)
 
     out.append(finding(
         "info", "Lutris keeps no log of the last run",

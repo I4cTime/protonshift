@@ -547,3 +547,36 @@ def test_in_the_sandbox_a_flatpak_heroics_own_usr_is_not_the_host(tmp_path: Path
     machine = sandboxed(heroic_root, host_root, heroic_flatpak=True)
     found = {f.id for f in collect_game(heroic_ref(tmp_path), machine).findings}
     assert "heroic-wine-unchecked" in found and "heroic-wine-ok" not in found
+
+
+def test_path_state_outside_and_inside_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    (home / "game").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    host_root = tmp_path / "run-host"
+    (host_root / "usr" / "bin").mkdir(parents=True)
+    (host_root / "usr" / "bin" / "wine").write_text("", encoding="utf-8")
+    outside = Machine()
+    inside = Machine(sandboxed=True, host_root=host_root)
+    # Outside: the path as given.
+    assert outside.path_state(home / "game") is True
+    assert outside.path_state(home / "gone") is False
+    # Inside: the home folder as is, /usr through the host mapping, anything else unseen.
+    assert inside.path_state(home / "game") is True
+    assert inside.path_state(home / "gone") is False
+    assert inside.path_state(Path("/usr/bin/wine")) is True
+    assert inside.path_state(Path("/usr/bin/not-there")) is False
+    assert inside.path_state(Path("/opt/wine/bin/wine")) is None
+    assert Machine(sandboxed=True, host_root=tmp_path / "none").path_state(Path("/usr/bin/wine")) is None
+
+
+def test_gather_machine_knows_when_it_is_sandboxed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(steam, "STEAM_ROOTS", [])
+    monkeypatch.setattr(heroic, "HEROIC_ROOTS", [])
+    monkeypatch.setattr(diagnose.gpu, "get_gpu_info", list)
+    monkeypatch.setattr(diagnose.tool_check, "is_tool_available", lambda _n: False)
+    monkeypatch.setattr(host, "in_flatpak", lambda: True)
+    machine = diagnose.gather_machine(run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", ""))
+    assert machine.sandboxed and machine.host_root == steam.FLATPAK_HOST_ROOT
+    assert machine.path_state(Path("/opt/nothing-here")) is None

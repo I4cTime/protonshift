@@ -115,25 +115,34 @@ def test_plan_for_dispatches_on_the_state() -> None:
 # --- display rows -----------------------------------------------------------------------------------
 
 
-def test_heroic_rows() -> None:
+def test_heroic_rows_show_only_what_changes() -> None:
     change = plan_heroic([Action("env", key="DXVK_ASYNC", value="1"), Action("remove_word", value="gamemoderun"),
                           Action("default_proton")], STATE)
     assert change.rows == (
         ("Environment", "DXVK_HUD=fps", "DXVK_HUD=fps  DXVK_ASYNC=1"),
         ("Wrappers", "/usr/bin/gamemoderun  mangohud", "mangohud"),
-        ("Game arguments", "-skipintro", "-skipintro"),
         ("Wine or Proton build", "GE-Proton9-20", "Heroic's default"),
     )
-    empty = HeroicState((), (), "", None)
-    assert display_rows(empty, empty) == (("Wine or Proton build", "Heroic's default", "Heroic's default"),)
-
-
-def test_steam_rows() -> None:
-    change = plan([Action("default_proton")], GameState("gamemoderun %command%", "GE-Proton9-20"))
-    assert change.rows == (
-        ("Launch options", "gamemoderun %command%", "gamemoderun %command%"),
-        ("Proton build", "GE-Proton9-20", "Steam's default"),
+    # A missing-wrapper fix shows the wrappers only.
+    assert plan_heroic([Action("remove_word", value="mangohud")], STATE).rows == (
+        ("Wrappers", "/usr/bin/gamemoderun  mangohud", "/usr/bin/gamemoderun"),
     )
+    assert plan_heroic([Action("game_arg", value="-dx11")], STATE).rows == (
+        ("Game arguments", "-skipintro", "-skipintro -dx11"),
+    )
+    # A plan that changes nothing has no rows.
+    assert plan_heroic([Action("manual", text="Verify the game files.")], STATE).rows == ()
+    empty = HeroicState((), (), "", None)
+    assert display_rows(empty, empty) == ()
+
+
+def test_steam_rows_show_only_what_changes() -> None:
+    change = plan([Action("default_proton")], GameState("gamemoderun %command%", "GE-Proton9-20"))
+    assert change.rows == (("Proton build", "GE-Proton9-20", "Steam's default"),)
+    change = plan([Action("remove_word", value="gamemoderun")], GameState("gamemoderun %command%", ""))
+    assert change.rows == (("Launch options", "gamemoderun %command%", change.after.launch_options),)
+    assert len(change.rows) == 1
+    assert plan([Action("manual", text="Do it.")], GameState("%command%", "")).rows == ()
 
 
 # --- disk -------------------------------------------------------------------------------------------
@@ -286,3 +295,47 @@ def test_undo_without_a_snapshot(root: Path) -> None:
 def test_an_empty_own_build_is_not_planned_on(root: Path) -> None:
     write_game(root, {**GAME, "wineVersion": {}})
     assert fix_apply.read_heroic_state(APP) is None
+
+
+# --- only what changes is written --------------------------------------------------------------------
+
+
+def block(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))[APP]
+
+
+def test_a_fix_that_sets_a_variable_writes_only_the_environment(root: Path) -> None:
+    # The game inherits its wrappers and build from Heroic's defaults.
+    (root / "config.json").write_text(json.dumps({"defaultSettings": {
+        "wrapperOptions": [{"exe": "gamemoderun", "args": ""}],
+        "wineVersion": {"bin": "/builds/ge/proton", "name": "GE-Proton9-20", "type": "proton"},
+    }}), encoding="utf-8")
+    path = write_game(root, {"winePrefix": "/prefixes/fancy"})
+    change = plan_heroic([Action("env", key="DXVK_ASYNC", value="1")], current())
+    assert apply_heroic(APP, change, label="A", finding_id="f").ok
+    data = block(path)
+    assert data["enviromentOptions"] == [{"key": "DXVK_ASYNC", "value": "1"}]
+    assert not {"wrapperOptions", "launcherArgs", "wineVersion"} & set(data)
+
+    assert undo_latest_heroic(APP).ok
+    data = block(path)
+    assert data["enviromentOptions"] == [] and current() == change.before
+    assert not {"wrapperOptions", "launcherArgs", "wineVersion"} & set(data)
+
+
+def test_writes_name_only_the_parts_that_differ(root: Path) -> None:
+    write_game(root, GAME)
+    before = current()
+    change = plan_heroic([Action("default_proton")], before)
+    calls: list[tuple[str, ...]] = []
+
+    def record(*_a: object, parts: tuple[str, ...], **_kw: object) -> bool:
+        calls.append(parts)
+        return True
+
+    moved = HeroicState(before.env, before.wrappers, "moved", None)
+    states = iter([before, moved, before])
+    result = apply_heroic(APP, change, label="A", finding_id="f", read=lambda _a: next(states), write=record)
+    assert not result.ok
+    # The fix writes the build; the rollback writes what the file has wrong: the build and the arguments.
+    assert calls == [("wine",), ("launcher_args", "wine")]

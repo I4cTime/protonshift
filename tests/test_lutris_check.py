@@ -400,3 +400,69 @@ def test_all_texts_are_plain(tmp_path: Path) -> None:
     texts += [f["detail"] for f in check_lutris(game=replace(game, runner="dosbox"), config=None,
                                                tool_exists=_tools())]
     assert texts and not [t for t in texts if "—" in t or "–" in t]
+
+
+# --- path_state: there, gone, cannot tell ------------------------------------------------------
+
+
+def _ps(hidden: Path | None = None, gone: Path | None = None):  # type: ignore[no-untyped-def]
+    def state(path: Path) -> bool | None:
+        if hidden is not None and (path == hidden or hidden in path.parents):
+            return None
+        if gone is not None and (path == gone or gone in path.parents):
+            return False
+        return path.exists()
+    return state
+
+
+@pytest.mark.parametrize(("which", "expected"), [
+    (None, "lutris-exe-ok"), ("gone", "lutris-exe-missing"), ("hidden", "lutris-exe-unchecked")])
+def test_path_state_decides_the_program(tmp_path: Path, which: str | None, expected: str) -> None:
+    game, config = _game(tmp_path), _config(tmp_path)
+    exe = Path(config.exe)
+    state = _ps(**({which: exe} if which else {}))
+    levels = _levels(check_lutris(game=game, config=config, tool_exists=_tools("umu-run"), path_state=state))
+    assert expected in levels
+    if which == "hidden":
+        assert "lutris-exe-missing" not in levels
+
+
+@pytest.mark.parametrize(("which", "expected"), [
+    (None, "lutris-folder-ok"), ("hidden", "lutris-folder-unchecked")])
+def test_path_state_decides_the_folder(tmp_path: Path, which: str | None, expected: str) -> None:
+    game, config = _game(tmp_path), _config(tmp_path, exe="/elsewhere/game.exe")
+    folder = Path(game.directory)
+    state = _ps(**({which: folder} if which else {}))
+    levels = _levels(check_lutris(game=game, config=config, tool_exists=_tools("umu-run"), path_state=state))
+    assert expected in levels and "lutris-folder-missing" not in levels
+
+
+@pytest.mark.parametrize(("which", "expected"), [
+    (None, "lutris-wine-ok"), ("gone", "lutris-wine-gone"), ("hidden", "lutris-wine-unchecked")])
+def test_path_state_decides_a_system_build(tmp_path: Path, which: str | None, expected: str) -> None:
+    build = lutris_check.SYSTEM_WINE_LIB / "wine-9" / "bin" / "wine"
+    _touch(build, 0o755)
+    game, config = _game(tmp_path), _config(tmp_path, wine_version="System wine-9")
+    state = _ps(**({which: build} if which else {}))
+    levels = _levels(check_lutris(game=game, config=config, tool_exists=_tools("umu-run"), path_state=state))
+    assert expected in levels
+
+
+def test_path_state_none_for_umu_is_could_not_check(tmp_path: Path) -> None:
+    install = _install(tmp_path, umu=False)
+    game, config = _game(tmp_path, install=install), _config(tmp_path)
+    state = _ps(hidden=install.runtime_dir)
+    levels = _levels(check_lutris(game=game, config=config, tool_exists=_tools(), path_state=state))
+    assert "lutris-umu-unchecked" in levels and "lutris-umu-missing" not in levels
+    levels = _levels(check_lutris(game=game, config=config, tool_exists=_tools()))
+    assert "lutris-umu-missing" in levels
+
+
+@pytest.mark.parametrize(("which", "expected"), [
+    (None, "lutris-prefix-ok"), ("hidden", "lutris-prefix-unchecked")])
+def test_path_state_decides_the_prefix(tmp_path: Path, which: str | None, expected: str) -> None:
+    game, config = _game(tmp_path), _config(tmp_path)
+    prefix = Path(config.prefix)
+    state = _ps(**({which: prefix} if which else {}))
+    levels = _levels(check_lutris(game=game, config=config, tool_exists=_tools("umu-run"), path_state=state))
+    assert expected in levels

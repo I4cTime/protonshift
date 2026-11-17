@@ -102,11 +102,12 @@ class Change:
 
     @property
     def rows(self) -> tuple[tuple[str, str, str], ...]:
-        """``(label, before, after)`` per setting, as plain text a player can read.
+        """``(label, before, after)`` per setting that changes, as plain text a player can read.
 
-        Steam: "Launch options" and "Proton build". Heroic: "Environment",
-        "Wrappers", "Game arguments" (each only when it has a value before or
-        after) and "Wine or Proton build". The preview shows exactly these.
+        Steam: "Launch options", "Proton build". Heroic: "Environment",
+        "Wrappers", "Game arguments", "Wine or Proton build". Only rows whose
+        before and after differ, so a plan that changes nothing has none. The
+        preview shows exactly these.
         """
         return display_rows(self.before, self.after)
 
@@ -260,25 +261,24 @@ def _wine_text(wine: heroic_config.HeroicWine | None) -> str:
 
 
 def display_rows(before: GameState | HeroicState, after: GameState | HeroicState) -> tuple[tuple[str, str, str], ...]:
-    """The rows :attr:`Change.rows` describes, for any pair of states of one kind."""
+    """The rows :attr:`Change.rows` describes, for any pair of states of one kind: only those that differ."""
+    rows: list[tuple[str, str, str]] = []
     if isinstance(before, HeroicState) and isinstance(after, HeroicState):
-        rows: list[tuple[str, str, str]] = []
-        for label, old, new in (
-            ("Environment", _env_text(before.env), _env_text(after.env)),
-            ("Wrappers", _wrappers_text(before.wrappers), _wrappers_text(after.wrappers)),
-        ):
-            if old or new:
-                rows.append((label, old, new))
-        if before.launcher_args.strip() or after.launcher_args.strip():
+        if before.env != after.env:
+            rows.append(("Environment", _env_text(before.env), _env_text(after.env)))
+        if before.wrappers != after.wrappers:
+            rows.append(("Wrappers", _wrappers_text(before.wrappers), _wrappers_text(after.wrappers)))
+        if before.launcher_args != after.launcher_args:
             rows.append(("Game arguments", before.launcher_args.strip(), after.launcher_args.strip()))
-        rows.append(("Wine or Proton build", _wine_text(before.wine), _wine_text(after.wine)))
-        return tuple(rows)
-    if isinstance(before, GameState) and isinstance(after, GameState):
-        return (
-            ("Launch options", before.launch_options, after.launch_options),
-            ("Proton build", before.compat_tool or STEAM_DEFAULT_LABEL, after.compat_tool or STEAM_DEFAULT_LABEL),
-        )
-    return ()
+        if before.wine != after.wine:
+            rows.append(("Wine or Proton build", _wine_text(before.wine), _wine_text(after.wine)))
+    elif isinstance(before, GameState) and isinstance(after, GameState):
+        if before.launch_options != after.launch_options:
+            rows.append(("Launch options", before.launch_options, after.launch_options))
+        if before.compat_tool != after.compat_tool:
+            rows.append(("Proton build", before.compat_tool or STEAM_DEFAULT_LABEL,
+                         after.compat_tool or STEAM_DEFAULT_LABEL))
+    return tuple(rows)
 
 
 # --------------------------------------------------------------------------- #
@@ -643,11 +643,27 @@ def read_heroic_state(app_id: str) -> HeroicState | None:
         return None
 
 
-def _heroic_write(app_id: str, target: HeroicState, *, unchanged: str, write: Writer) -> str:
-    """Write ``target``. ``""`` on success, else a sentence for the user."""
+def heroic_parts(a: HeroicState | None, b: HeroicState) -> tuple[str, ...]:
+    """The parts of the settings that differ between ``a`` and ``b`` (all of them when ``a`` is unknown).
+
+    Names as ``heroic_config.LAUNCH_PARTS`` has them. Only these are written,
+    so a setting the game inherits from Heroic's defaults is not turned into
+    the game's own copy.
+    """
+    names = ("env", "wrappers", "launcher_args", "wine")
+    if a is None:
+        return names
+    return tuple(n for n in names if getattr(a, n) != getattr(b, n))
+
+
+def _heroic_write(app_id: str, target: HeroicState, *, unchanged: str, write: Writer,
+                  parts: Sequence[str]) -> str:
+    """Write the ``parts`` of ``target``. ``""`` on success, else a sentence for the user."""
+    if not parts:
+        return ""
     try:
         ok = write(app_id, env=target.env, wrappers=target.wrappers, launcher_args=target.launcher_args,
-                   wine=target.wine)
+                   wine=target.wine, parts=tuple(parts))
     except ValueError:
         return _HEROIC_REFUSED.format(unchanged=unchanged)
     except Exception:  # noqa: BLE001 - a write that raised did not happen as far as the caller knows
@@ -666,6 +682,9 @@ def apply_heroic(
 ) -> ApplyResult:
     """Write ``change.after`` to a Heroic game's settings, after saving a snapshot to undo it.
 
+    Only the parts that differ between ``before`` and ``after`` are written
+    (a rollback or an Undo: those that differ between the file and what they
+    put back); the read-back still compares the whole state.
     The same order and guarantees as :func:`apply_change`: the state is read
     again and a plan made from older settings is refused (``conflict``); the
     snapshot is saved before anything is written; the file is read back and
@@ -694,14 +713,16 @@ def apply_heroic(
             False, "ProtonShift could not save a way to undo this fix, so nothing was changed.", "", current,
         )
 
-    failure = _heroic_write(app_id, after, unchanged="nothing was changed", write=write)
+    failure = _heroic_write(app_id, after, unchanged="nothing was changed", write=write,
+                            parts=heroic_parts(before, after))
     now = read(app_id)
     if not failure and now == after:
         return ApplyResult(True, "The fix was applied. You can undo it from Diagnose.", snap.id, now,
                            launch_changed=True)
     if now != before:
         # Put the old settings back: a fix that did not land as planned is not kept.
-        _heroic_write(app_id, before, unchanged="nothing was changed", write=write)
+        undo_parts = heroic_parts(now, before) if now is not None else heroic_parts(after, before)
+        _heroic_write(app_id, before, unchanged="nothing was changed", write=write, parts=undo_parts)
         now = read(app_id)
     if now == before:
         snapshots.drop_heroic(app_id, snap.id)
@@ -752,7 +773,8 @@ def undo_latest_heroic(
             + detail,
             snap.id, current, conflict=True,
         )
-    failure = _heroic_write(app_id, snap.before, unchanged="the fix is still in place", write=write)
+    failure = _heroic_write(app_id, snap.before, unchanged="the fix is still in place", write=write,
+                            parts=heroic_parts(current, snap.before))
     now = read(app_id)
     if now == snap.before:
         snapshots.drop_heroic(app_id, snap.id)

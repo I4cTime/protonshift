@@ -283,3 +283,47 @@ def test_actions_are_only_heroic_types(install: Path, builds: dict) -> None:
                          verbose_logs=False), install)
     allowed = {"env", "unset_env", "game_arg", "remove_word", "default_proton", "manual"}
     assert all(a.type in allowed for f in out.values() for a in f["actions"])
+
+
+# --- path_state: there, gone, cannot tell ------------------------------------------------------
+
+
+def _states(found: dict[Path, bool | None]):  # type: ignore[no-untyped-def]
+    return lambda path: found.get(Path(path), False)
+
+
+def _with(settings: HeroicLaunchSettings, install: Path, path_state) -> dict[str, dict[str, Any]]:  # type: ignore[no-untyped-def]
+    found = check_heroic(settings=settings, install_path=install, is_native=False, flatpak=False,
+                         tool_exists=lambda _n: True, path_state=path_state)
+    return {f["id"]: f for f in found}
+
+
+@pytest.mark.parametrize(("state", "expected"), [
+    (True, "heroic-wine-ok"), (False, "heroic-wine-gone-no-default"), (None, "heroic-wine-unchecked")])
+def test_path_state_decides_the_build(install: Path, state: bool | None, expected: str) -> None:
+    wine = HeroicWine("Sys", "/usr/bin/proton", "proton")
+    out = _with(_settings(wine=wine, own_wine=True), install, _states({install: True, Path(wine.bin): state}))
+    assert expected in out
+    assert not any(i.startswith("heroic-wine-gone") for i in out) or state is False
+
+
+def test_a_default_that_cannot_be_told_offers_no_action(install: Path) -> None:
+    wine = HeroicWine("Old", "/gone/proton", "proton")
+    default = HeroicWine("Def", "/hidden/proton", "proton")
+    out = _with(_settings(wine=wine, own_wine=True, default_wine=default), install,
+                _states({install: True, Path(wine.bin): False, Path(default.bin): None}))
+    assert out["heroic-wine-gone"]["actions"] == () and "heroic-wine-gone-no-default" not in out
+
+
+@pytest.mark.parametrize(("state", "expected"), [
+    (True, "heroic-wrappers-ok"), (False, "heroic-wrapper-missing-strace"),
+    (None, "heroic-wrapper-unchecked-strace")])
+def test_path_state_decides_the_wrapper(install: Path, state: bool | None, expected: str) -> None:
+    out = _with(_settings(wrappers=(("/opt/strace", ""),)), install, _states({install: True, Path("/opt/strace"): state}))
+    assert expected in out
+
+
+@pytest.mark.parametrize(("state", "expected"), [
+    (True, "heroic-install-ok"), (False, "heroic-install-missing"), (None, "heroic-install-unchecked")])
+def test_path_state_decides_the_install_folder(install: Path, state: bool | None, expected: str) -> None:
+    assert expected in _with(_settings(), install, _states({install: state}))
