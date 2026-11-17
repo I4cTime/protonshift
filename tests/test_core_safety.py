@@ -425,6 +425,39 @@ def test_fix_pack_env_in_the_families_is_accepted(key: str) -> None:
     assert action == Action("env", key=key, value="1")
 
 
+def _heroic_rule(match: dict, *actions: dict) -> dict:
+    raw = _pack_rule(*actions)
+    raw["match"] = match
+    return raw
+
+
+# On a plain Wine build a PROTON_ variable does nothing; a Heroic rule that
+# sets one must be limited to Proton builds, or it offers a fix that changes
+# nothing.
+@pytest.mark.parametrize("when", [None, {"runner": ["wine"]}, {"runner": ["proton", "wine"]}])
+def test_fix_pack_heroic_proton_variable_needs_proton_runner(when: dict | None) -> None:
+    match: dict = {"launchers": ["steam", "heroic"], "log": [r"wine: could not load kernel32\.dll"]}
+    if when is not None:
+        match["when"] = when
+    with pytest.raises(PackError, match="runner"):
+        parse_rule(_heroic_rule(match, {"type": "env", "key": "PROTON_ENABLE_NVAPI", "value": "1"}))
+    match["when"] = {"runner": ["proton"]}
+    parsed = parse_rule(_heroic_rule(match, {"type": "env", "key": "PROTON_ENABLE_NVAPI", "value": "1"}))
+    assert parsed.when.runner == ("proton",)
+
+
+# A GOG id can be the same number as a Steam App ID and mean another game, so
+# a per-game rule must never reach a Heroic game.
+@pytest.mark.parametrize("launchers", [["heroic"], ["steam", "heroic"]])
+def test_fix_pack_app_ids_never_reach_heroic(launchers: list) -> None:
+    raw = _heroic_rule(
+        {"launchers": launchers, "app_ids": ["1091500"], "log": [r"wine: could not load kernel32\.dll"]},
+        {"type": "env", "key": "WINE_CPU_TOPOLOGY", "value": "4:0,1,2,3"},
+    )
+    with pytest.raises(PackError, match="app_ids"):
+        parse_rule(raw)
+
+
 def test_engine_logging_row_still_plans() -> None:
     change = plan([Action("env", "PROTON_LOG", "1")], GameState("", ""))
     assert change.blocked == "" and change.after.launch_options == "PROTON_LOG=1 %command%"

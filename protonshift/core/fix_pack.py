@@ -34,6 +34,10 @@ from . import fixes as _fixes
 PACK_FORMAT = "protonshift-fix-pack"
 PACK_VERSION = 2
 SEVERITIES = ("blocking", "likely", "advice")
+# The launchers whose games a rule may apply to. Absent means Steam only: a rule
+# reaches another launcher's games only once someone checked it holds there.
+LAUNCHERS = ("steam", "heroic")
+DEFAULT_LAUNCHERS = ("steam",)
 
 _BUNDLED_PATH = Path(__file__).parent / "data" / "fix_pack.json"
 _MAX_PACK_BYTES = 2 * 1024 * 1024
@@ -80,12 +84,16 @@ _USER_ID_PREFIX = "user-"
 
 _PACK_KEYS = frozenset({"format", "version", "revision", "rules"})
 _RULE_KEYS = ("id", "title", "cause", "severity", "match", "actions", "source", "verified")
-_MATCH_KEYS = frozenset({"app_ids", "log", "log_also", "log_none", "when"})
+_MATCH_KEYS = frozenset({"launchers", "app_ids", "log", "log_also", "log_none", "when"})
 _WHEN_CHOICES = {
     "gpu_vendor": ("nvidia", "amd", "intel"),
     "session": ("wayland", "x11"),
     "proton_family": ("valve", "ge", "cachyos", "other"),
+    "runner": ("proton", "wine"),
 }
+# Choice lists added with the launchers: a value listed twice is a mistake in
+# the data, so it rejects the rule rather than being read once.
+_UNIQUE_CHOICES = frozenset({"runner"})
 _WHEN_INTS = ("proton_major_min", "proton_major_max")
 _WHEN_KEYS = frozenset({*_WHEN_CHOICES, *_WHEN_INTS, "launch_has", "env_set", "env_unset"})
 # Every field listed for a type is required; any other field is a rejection.
@@ -118,6 +126,7 @@ class When:
     proton_family: tuple[str, ...] = ()
     proton_major_min: int | None = None
     proton_major_max: int | None = None
+    runner: tuple[str, ...] = ()
     launch_has: tuple[str, ...] = ()
     env_set: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
@@ -137,6 +146,7 @@ class Rule:
     actions: tuple[Action, ...]
     source: str
     verified: str
+    launchers: tuple[str, ...] = DEFAULT_LAUNCHERS
     origin: str = "pack"  # "pack" or "user"
 
 
@@ -185,6 +195,16 @@ def _str_list(value: object, where: str) -> list[str]:
         if not isinstance(item, str):
             raise PackError(f"{where}: every entry must be a string")
     return value
+
+
+def _choice_list(value: object, where: str, choices: tuple[str, ...], *, unique: bool) -> tuple[str, ...]:
+    items = _str_list(value, where)
+    for item in items:
+        if item not in choices:
+            raise PackError(f"{where}: {item!r} is not one of {', '.join(choices)}")
+    if unique and len(items) != len(set(items)):
+        raise PackError(f"{where}: lists a value twice")
+    return tuple(items)
 
 
 def env_key_problem(key: object, *, setting: bool) -> str:
@@ -433,11 +453,7 @@ def _parse_when(raw: object) -> When:
     fields: dict[str, Any] = {}
     for name, choices in _WHEN_CHOICES.items():
         if name in raw:
-            items = _str_list(raw[name], f"when.{name}")
-            for item in items:
-                if item not in choices:
-                    raise PackError(f"when.{name}: {item!r} is not one of {', '.join(choices)}")
-            fields[name] = tuple(items)
+            fields[name] = _choice_list(raw[name], f"when.{name}", choices, unique=name in _UNIQUE_CHOICES)
     for name in _WHEN_INTS:
         if name in raw:
             value = raw[name]
@@ -543,6 +559,9 @@ def parse_rule(raw: object) -> Rule:
     if not isinstance(match, dict):
         raise PackError("match: must be an object")
     _check_keys(match, _MATCH_KEYS, "match")
+    launchers = DEFAULT_LAUNCHERS
+    if "launchers" in match:
+        launchers = _choice_list(match["launchers"], "match.launchers", LAUNCHERS, unique=True)
     app_ids: tuple[str, ...] = ()
     if "app_ids" in match:
         ids = _str_list(match["app_ids"], "match.app_ids")
@@ -558,10 +577,22 @@ def parse_rule(raw: object) -> Rule:
         raise PackError("match.log_none: only allowed together with log")
     log_none = _compile_log_list(match["log_none"], "match.log_none") if "log_none" in match else ()
     when = _parse_when(match["when"]) if "when" in match else When()
+    # launchers only says whose games; on its own it would match every game.
     if not (app_ids or log or when.launch_has or when.env_set):
         raise PackError("match: needs app_ids, log, or a when with launch_has or env_set")
     if app_ids and not log and severity != "advice":
         raise PackError("severity: a rule with app_ids and no log must be advice")
+    # A GOG or Epic id can be the same number as a Steam App ID and mean
+    # another game.
+    if app_ids and launchers != ("steam",):
+        raise PackError("match.launchers: a rule with app_ids may only list steam")
+    actions = _parse_actions(raw["actions"])
+    # On a plain Wine build a PROTON_ variable does nothing, so the finding
+    # would offer a fix that changes nothing.
+    if "heroic" in launchers and when.runner != ("proton",) and any(
+        a.type == "env" and a.key.startswith("PROTON_") for a in actions
+    ):
+        raise PackError('when.runner: a heroic rule that sets a PROTON_ variable needs runner ["proton"]')
 
     return Rule(
         id=rule_id,
@@ -573,9 +604,10 @@ def parse_rule(raw: object) -> Rule:
         log_also=log_also,
         log_none=log_none,
         when=when,
-        actions=_parse_actions(raw["actions"]),
+        actions=actions,
         source=_source(raw["source"]),
         verified=_verified(raw["verified"]),
+        launchers=launchers,
     )
 
 
@@ -729,6 +761,8 @@ def user_rules(app_id: str) -> list[Rule]:
             actions=(action,),
             source="",
             verified="",
+            # The file is named after a Steam App ID: user fixes are for Steam games.
+            launchers=("steam",),
             origin="user",
         ))
     return rules

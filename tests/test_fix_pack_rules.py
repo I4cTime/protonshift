@@ -246,19 +246,23 @@ SETTINGS: dict[str, tuple[tuple[str, ...], dict[str, object], tuple[Action, ...]
         (Action("remove_word", value="mangohud"),),
     ),
     "esync-switch-obsolete": (
-        (), {"env_set": ("PROTON_NO_ESYNC",), "proton_family": ("valve",), "proton_major_min": 11},
+        (), {"env_set": ("PROTON_NO_ESYNC",), "proton_family": ("valve",), "proton_major_min": 11,
+         "runner": ("proton",)},
         (unset("PROTON_NO_ESYNC"),),
     ),
     "d9vk-switch-obsolete": (
-        (), {"env_set": ("PROTON_USE_D9VK",), "proton_family": ("valve",), "proton_major_min": 5},
+        (), {"env_set": ("PROTON_USE_D9VK",), "proton_family": ("valve",), "proton_major_min": 5,
+         "runner": ("proton",)},
         (unset("PROTON_USE_D9VK"),),
     ),
     "seccomp-switch-obsolete": (
-        (), {"env_set": ("PROTON_USE_SECCOMP",), "proton_family": ("valve",), "proton_major_min": 6},
+        (), {"env_set": ("PROTON_USE_SECCOMP",), "proton_family": ("valve",), "proton_major_min": 6,
+         "runner": ("proton",)},
         (unset("PROTON_USE_SECCOMP"),),
     ),
     "nvapi-switch-wrong-build": (
-        (), {"env_set": ("PROTON_ENABLE_NVAPI",), "proton_family": ("valve",), "proton_major_min": 9},
+        (), {"env_set": ("PROTON_ENABLE_NVAPI",), "proton_family": ("valve",), "proton_major_min": 9,
+         "runner": ("proton",)},
         (unset("PROTON_ENABLE_NVAPI"),),
     ),
     "gamescope-blocks-wayland-game": (
@@ -285,7 +289,7 @@ def test_settings_rule_shape(rule_id: str) -> None:
     for name, value in when.items():
         assert getattr(rule.when, name) == value, name
     unset_fields = {"gpu_vendor", "session", "proton_family", "proton_major_min", "proton_major_max",
-                    "launch_has", "env_set", "env_unset"} - set(when)
+                    "runner", "launch_has", "env_set", "env_unset"} - set(when)
     for name in unset_fields:
         assert getattr(rule.when, name) in ((), None), name
     assert tuple(a for a in rule.actions if a.type != "manual") == changes
@@ -352,7 +356,7 @@ ALLOWED_HOSTS = {
 
 def test_pack_loads_every_rule() -> None:
     assert PACK.rejected == []
-    assert PACK.revision == "2026.11.3"
+    assert PACK.revision == "2026.11.4"
     assert len(RULES) == len(PACK.rules)
 
 
@@ -405,11 +409,77 @@ def test_file_has_no_dashes_and_is_indented_by_two() -> None:
 def test_keys_are_in_contract_order() -> None:
     data = json.loads(PACK_PATH.read_text(encoding="utf-8"))
     assert list(data) == ["format", "version", "revision", "rules"]
-    match_order = ["app_ids", "log", "log_also", "log_none", "when"]
+    match_order = ["launchers", "app_ids", "log", "log_also", "log_none", "when"]
     for item in data["rules"]:
         assert list(item) == list(fix_pack._RULE_KEYS), item["id"]
         keys = list(item["match"])
         assert keys == [k for k in match_order if k in keys], item["id"]
         for action in item["actions"]:
             assert next(iter(action)) == "type", item["id"]
-        assert item["verified"] == "2026-11-16", item["id"]
+        expected = "2026-11-17" if item["id"] in HEROIC else "2026-11-16"
+        assert item["verified"] == expected, item["id"]
+
+
+# --------------------------------------------------------------------------- #
+# launchers
+# --------------------------------------------------------------------------- #
+
+# The rules that reach Heroic games, each checked against its source for it
+# (verified 2026-11-17). A rule stays Steam only when its line is written by
+# Proton's own script (only a Steam Proton log has those), when a text names
+# Steam or a Steam-only remedy, when it is per game, or when its texts speak
+# of launch options. Changing this set is a decision; the test makes it one.
+HEROIC = {
+    "open-files-limit": (),
+    "vulkan-loader-missing": (),
+    "vulkan-no-driver": (),
+    "dxvk-init-failed": (),
+    "d3d12-driver-lacks-feature": (),
+    "esync-switch-obsolete": ("proton",),
+    "d9vk-switch-obsolete": ("proton",),
+    "seccomp-switch-obsolete": ("proton",),
+    "nvapi-switch-wrong-build": ("proton",),
+}
+
+
+def test_heroic_rules_are_the_checked_ones() -> None:
+    listed = {r.id: r.when.runner for r in PACK.rules if "heroic" in r.launchers}
+    assert listed == HEROIC
+
+
+@pytest.mark.parametrize("rule", PACK.rules, ids=lambda r: r.id)
+def test_launchers_are_steam_or_steam_and_heroic(rule: Rule) -> None:
+    assert rule.launchers in (("steam",), ("steam", "heroic"))
+
+
+@pytest.mark.parametrize("rule", [r for r in PACK.rules if "heroic" in r.launchers], ids=lambda r: r.id)
+def test_heroic_rule_texts_do_not_name_steam(rule: Rule) -> None:
+    # The texts are shared by both launchers; a Steam remedy shown for a
+    # Heroic game would send the player to the wrong place.
+    for text in _texts(rule):
+        assert "steam" not in text.lower(), text
+        assert "launch options" not in text, text
+
+
+def test_no_per_game_rule_lists_heroic() -> None:
+    assert [r.id for r in PACK.rules if r.app_ids and r.launchers != ("steam",)] == []
+
+
+def test_every_heroic_log_rule_has_a_matching_sample() -> None:
+    sampled = {rid for rid, _ in MATCHES}
+    assert sorted(r.id for r in PACK.rules if r.log and "heroic" in r.launchers and r.id not in sampled) == []
+
+
+@pytest.mark.parametrize("rule_id", ["low-file-limit-warning", "low-max-map-count"])
+def test_proton_script_lines_stay_steam_only(rule_id: str) -> None:
+    # Proton's script writes these into its own log header (log_file.write);
+    # a Heroic launch.log never has them.
+    assert RULES[rule_id].launchers == ("steam",)
+
+
+@pytest.mark.parametrize("rule", [r for r in PACK.rules if "heroic" in r.launchers], ids=lambda r: r.id)
+def test_heroic_rules_that_touch_proton_variables_need_proton(rule: Rule) -> None:
+    proton_vars = [a.key for a in rule.actions if a.key.startswith("PROTON_")]
+    proton_vars += [v for v in rule.when.env_set if v.startswith("PROTON_")]
+    if proton_vars or rule.when.proton_family or rule.when.proton_major_min is not None:
+        assert rule.when.runner == ("proton",), rule.id
