@@ -356,7 +356,7 @@ ALLOWED_HOSTS = {
 
 def test_pack_loads_every_rule() -> None:
     assert PACK.rejected == []
-    assert PACK.revision == "2026.11.4"
+    assert PACK.revision == "2026.11.5"
     assert len(RULES) == len(PACK.rules)
 
 
@@ -426,10 +426,23 @@ def test_keys_are_in_contract_order() -> None:
 
 # The rules that reach Heroic games, each checked against its source for it
 # (verified 2026-11-17). A rule stays Steam only when its line is written by
-# Proton's own script (only a Steam Proton log has those), when a text names
-# Steam or a Steam-only remedy, when it is per game, or when its texts speak
-# of launch options. Changing this set is a decision; the test makes it one.
+# Proton's own script (only a Steam Proton log has those), when its remedy has
+# no Heroic counterpart that was checked in Heroic's own source, when it is
+# per game, or when it looks at launch options (Heroic's own MangoHud and
+# gamescope switches are not in the wrapper list). Changing this set is a
+# decision; the test makes it one.
 HEROIC = {
+    "prefix-not-owned": (),
+    "prefix-wrong-arch": (),
+    "prefix-registry-corrupt": (),
+    "prefix-write-failed": (),
+    "prefix-broken-kernel32": (),
+    "wineserver-stuck": (),
+    "sync-stale-server": (),
+    "missing-library": (),
+    "wrong-kind-of-library": (),
+    "no-display-driver": (),
+    "vulkan-loader-no-drivers": (),
     "open-files-limit": (),
     "vulkan-loader-missing": (),
     "vulkan-no-driver": (),
@@ -453,12 +466,30 @@ def test_launchers_are_steam_or_steam_and_heroic(rule: Rule) -> None:
 
 
 @pytest.mark.parametrize("rule", [r for r in PACK.rules if "heroic" in r.launchers], ids=lambda r: r.id)
-def test_heroic_rule_texts_do_not_name_steam(rule: Rule) -> None:
-    # The texts are shared by both launchers; a Steam remedy shown for a
-    # Heroic game would send the player to the wrong place.
+def test_heroic_rule_texts_name_both_launchers_or_neither(rule: Rule) -> None:
+    # The texts are shared by both launchers; a Steam remedy shown alone for a
+    # Heroic game would send the player to the wrong place. A Heroic game has
+    # no launch options.
     for text in _texts(rule):
-        assert "steam" not in text.lower(), text
+        if "steam" in text.lower():
+            assert "heroic" in text.lower(), text
         assert "launch options" not in text, text
+
+
+@pytest.mark.parametrize("rule_id", ["missing-library", "wrong-kind-of-library"])
+def test_verify_step_names_both_launchers_menus(rule_id: str) -> None:
+    # Heroic's game page menu entry is "Verify and repair" (gamepage.json,
+    # submenu.verify), for Epic, GOG and Amazon games.
+    (text, *_) = (a.text for a in RULES[rule_id].actions if a.type == "manual")
+    assert "Verify integrity of game files" in text and "Verify and repair" in text
+
+
+@pytest.mark.parametrize("rule_id", ["prefix-wrong-arch", "prefix-registry-corrupt", "prefix-broken-kernel32"])
+def test_prefix_reset_names_both_launchers(rule_id: str) -> None:
+    # Heroic makes a new prefix before a launch when the folder is gone
+    # (verifyWinePrefix in its launcher.ts), as Steam does.
+    (text, *_) = (a.text for a in RULES[rule_id].actions if a.type == "manual")
+    assert "Delete prefix" in text and "Steam or Heroic builds a new one" in text
 
 
 def test_no_per_game_rule_lists_heroic() -> None:
