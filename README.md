@@ -70,23 +70,40 @@ locally from the manifest; full variants and options are in
 
 One button per game that lists what is wrong with it, most serious first:
 "Stops the game from starting", "Probably the cause", "Worth trying", "For
-context" and "Checked and fine". It looks at the game's launch options,
-Proton build and install folder, the end of its Proton log, this PC (Vulkan,
-a 32-bit Vulkan driver, free disk space) and a bundled pack of 26 rules, each
-linked to where its knowledge comes from. Every finding shows the log line or
-setting behind it. "Fix this" shows the launch options and Proton build
-before and after, saves a snapshot, then applies the change; Undo puts it
-back, also after a restart. Diagnose reads files and settings only and never
-starts the game. It covers Steam games and Non-Steam shortcuts; for a
-shortcut it copies the new launch options instead of writing them. The rule
-format is in [docs/fix-pack.md](docs/fix-pack.md).
+context" and "Checked and fine". It works for Steam games, Non-Steam
+shortcuts, Heroic games and Lutris games, and looks at the game's own
+settings as its launcher would use them (launch options, Proton or Wine
+build, install folder, prefix, wrappers), the game's last log (the Proton
+log for Steam, Heroic's launch log when "verbose logs" is on), this PC (a
+working Vulkan driver, a 32-bit Vulkan driver, free disk space) and a
+bundled pack of 26 rules, each linked to where its knowledge comes from.
+Every finding shows the log line or setting behind it. "Fix this" shows each
+setting the fix changes before and after, saves a snapshot, then applies the
+change; Undo puts it back, also after a restart. Fixes apply to Steam and
+Heroic games. For a Non-Steam shortcut Diagnose copies the new launch
+options instead of writing them, and for a Lutris game each finding says
+what to change in Lutris: ProtonShift never writes to Lutris, and Lutris
+keeps no log of a game's last run. Diagnose reads files and settings only
+and never starts the game. The rule format is in
+[docs/fix-pack.md](docs/fix-pack.md).
+
+### Library health
+
+After the library loads, every game is checked in the background, from its
+settings and logs only. A game that will not start gets a red mark, one that
+is worth a look an amber mark, and the Library tab shows how many need
+attention; the "Needs attention" filter lists only those. A game whose check
+could not run says why instead of being called fine. A problem with this PC,
+such as no working Vulkan driver, is shown once above the list and in the
+System page's "Game readiness" card, not on every game.
 
 ### Your entire library, unified
 
 Pulls games from **Steam** (including Non-Steam shortcuts you added by hand),
 **Heroic** (Epic, GOG, Amazon and sideloaded games) and **Lutris** into one
 searchable list, with per-source counts and one-click launch, install-folder,
-and Wine-prefix access. Native Linux games are marked as such, and Steam's own
+and Wine-prefix access. The game pane starts with the game's status and
+Diagnose; the settings below it sit under "Tune this game". Native Linux games are marked as such, and Steam's own
 tools (Proton builds, runtimes) are kept out of the list.
 
 ### Launch options, with quick presets

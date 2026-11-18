@@ -14,7 +14,8 @@
       UI for the things that usually mean editing config files by hand:
     </p>
     <ul>
-      <li>Diagnose a game that won't start: one ranked list of findings from its settings, its Proton log, your PC and a bundled set of rules, with fixes you can preview and undo</li>
+      <li>Diagnose a Steam, Heroic or Lutris game that won't start: one ranked list of findings from its settings, its last log, your PC and a bundled set of rules, with fixes for Steam and Heroic games you can preview and undo</li>
+      <li>See which games in your library need attention, checked in the background</li>
       <li>Read a game's Proton log, filtered to the lines that look like problems</li>
       <li>Install and remove GE-Proton builds, and pick the Proton build for each game</li>
       <li>Build gamescope launch commands (resolution, FSR, HDR, frame limits)</li>
