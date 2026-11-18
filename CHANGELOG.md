@@ -107,9 +107,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Lutris game settings are found by the file Lutris records for the game;
   the old lookup could pick another game's file. Settings Lutris keeps in
   `~/.config/lutris` are found too.
-- **Flatpak bundle from GitHub releases: Lutris games were missing** when
-  Lutris itself is the Flatpak build. The bundle now gets a read-only view
-  of that Lutris's library.
 
 ## [1.3.2] - 2026-10-13
 
