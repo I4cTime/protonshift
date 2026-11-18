@@ -25,6 +25,7 @@ from .controllers import (
     GamescopeController,
     GameToolsController,
     GeProtonController,
+    HealthController,
     HeroicController,
     LaunchOptionsController,
     MangoHudController,
@@ -104,9 +105,30 @@ def main() -> int:
     # editor re-reads Steam so it shows the Proton build now saved, and the
     # line too when the write changed it (or the editor has nothing unsaved).
     # Also after a failed write: part of it may have landed.
-    diagnose.settingsWritten.connect(lambda _app, ok, _launch_changed: sounds.chime(ok))
+    diagnose.settingsWritten.connect(lambda _app, ok, _launch_changed, _source: sounds.chime(ok))
     diagnose.settingsWritten.connect(
-        lambda app_id, _ok, launch_changed: launch.reloadFromSteam(app_id, launch_changed))
+        lambda app_id, _ok, launch_changed, source:
+        launch.reloadFromSteam(app_id, launch_changed) if source == "steam" else None)
+    # After a Heroic fix or its undo the Heroic settings card shows the new values.
+    diagnose.settingsWritten.connect(
+        lambda app_id, _ok, _launch_changed, source: heroic.reloadFor(app_id) if source == "heroic" else None)
+
+    # Library health: the whole library is checked in the background each time
+    # it finishes loading, and one game again whenever ProtonShift writes its
+    # settings (a Diagnose fix or undo, the launch options editor, the Proton
+    # picker, the Heroic settings card).
+    health = HealthController()
+
+    def rescan(app_id: str, sources: tuple[str, ...]) -> None:
+        for game in library.games:
+            if game.get("appId") == app_id and game.get("source") in sources:
+                health.rescan(game)
+
+    library.gamesChanged.connect(lambda: health.scan(library.games))
+    diagnose.settingsWritten.connect(lambda app_id, _ok, _launch_changed, source: rescan(app_id, (source,)))
+    # Steam keeps a shortcut's Proton build in the same file as a game's, by app id.
+    launch.settingsWritten.connect(lambda app_id: rescan(app_id, ("steam", "shortcut")))
+    heroic.settingsWritten.connect(lambda app_id: rescan(app_id, ("heroic",)))
     # installed/removed builds should show up in the per-game Proton picker
     ge_proton.toolsChanged.connect(launch.reloadProton)
     ctx = engine.rootContext()
@@ -133,6 +155,7 @@ def main() -> int:
     ctx.setContextProperty("sounds", sounds)
     ctx.setContextProperty("about", about)
     ctx.setContextProperty("diagnose", diagnose)
+    ctx.setContextProperty("health", health)
     ctx.setContextProperty("protonLog", proton_log)
     ctx.setContextProperty("appVersion", __version__)
 
