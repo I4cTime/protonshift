@@ -106,7 +106,7 @@ def test_healthy_wine_game(tmp_path: Path) -> None:
     for f in findings:
         assert f["id"].startswith("lutris-") and f["actions"] == ()
         for text in (f["title"], f["detail"], f["fix"]):
-            assert "—" not in text and "–" not in text
+            assert "\u2014" not in text and "\u2013" not in text
 
 
 def test_healthy_native_game_has_no_wine_rows(tmp_path: Path) -> None:
@@ -399,7 +399,7 @@ def test_all_texts_are_plain(tmp_path: Path) -> None:
             texts += [f["title"], f["detail"], f["fix"]]
     texts += [f["detail"] for f in check_lutris(game=replace(game, runner="dosbox"), config=None,
                                                tool_exists=_tools())]
-    assert texts and not [t for t in texts if "—" in t or "–" in t]
+    assert texts and not [t for t in texts if "\u2014" in t or "\u2013" in t]
 
 
 # --- path_state: there, gone, cannot tell ------------------------------------------------------

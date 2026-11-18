@@ -139,10 +139,9 @@ def test_lutris_findings_never_offer_a_fix():
 def test_preview_rows_for_both_backends():
     steam = fix_apply.Change(GameState("a %command%", "proton_9_0"), GameState("b %command%", "proton_9_0"), (), "")
     rows = preview_rows(steam)
-    assert [(r["label"], r["changed"], r["line"]) for r in rows] == [
-        ("Launch options", True, False), ("Proton build", False, True)]
+    # Only what the fix changes is listed: the Proton build stays as it is here.
+    assert [(r["label"], r["changed"], r["line"]) for r in rows] == [("Launch options", True, False)]
     heroic = fix_apply.Change(HeroicState((), (("gamemoderun", ""),), "", None),
                               HeroicState((), (), "", None), (), "")
     rows = preview_rows(heroic)
-    assert rows[0] == {"label": "Wrappers", "before": "gamemoderun", "after": "", "changed": True, "line": False}
-    assert rows[-1]["label"] == "Wine or Proton build" and rows[-1]["line"] is True
+    assert rows == [{"label": "Wrappers", "before": "gamemoderun", "after": "", "changed": True, "line": False}]
