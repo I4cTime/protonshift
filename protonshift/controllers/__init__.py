@@ -14,6 +14,7 @@ from .gamepad_controller import GamepadController
 from .games_controller import GamesController
 from .gamescope_controller import GamescopeController
 from .ge_proton_controller import GeProtonController
+from .health_controller import HealthController
 from .heroic_controller import HeroicController
 from .launch_controller import LaunchOptionsController
 from .mangohud_controller import MangoHudController
@@ -40,6 +41,7 @@ __all__ = [
     "GamesController",
     "GamescopeController",
     "GeProtonController",
+    "HealthController",
     "HeroicController",
     "LaunchOptionsController",
     "MangoHudController",

@@ -11,7 +11,48 @@ RowLayout {
     spacing: Theme.spaceLg
 
     property string query: ""
-    property string sourceFilter: "all"   // all | steam | shortcut | heroic | lutris
+    property string sourceFilter: "all"   // all | steam | shortcut | heroic | lutris | attention
+
+    // Library health (`health`, the HealthController), handed in by main.qml.
+    // Its marks live in their own map keyed "<source>:<appId>", never on the
+    // game rows, so a result never re-emits the whole game list.
+    property var healthCtl: null
+    readonly property var statuses: page.healthCtl ? page.healthCtl.statuses : ({})
+    readonly property int attentionCount: page.healthCtl ? page.healthCtl.attentionCount : 0
+    readonly property bool healthScanning: page.healthCtl !== null && page.healthCtl.scanning
+    readonly property var pcProblem: {
+        var checks = page.healthCtl ? page.healthCtl.pcChecks : []
+        for (var i = 0; i < checks.length; i++)
+            if (checks[i].state === "problem") return checks[i]
+        return null
+    }
+    readonly property var selectedGame: library.selected
+    // the System page holds the details of a problem with this PC
+    signal systemPageRequested()
+
+    function healthKey(g) {
+        return g ? (g.source || "steam") + ":" + (g.appId || "") : ""
+    }
+    // {state, blocking, likely, headline} or undefined when not checked yet
+    function healthOf(g) {
+        return page.statuses[page.healthKey(g)]
+    }
+    function marked(g) {
+        var h = page.healthOf(g)
+        return h !== undefined && (h.state === "attention" || h.state === "look")
+    }
+    function markTone(state) {
+        if (state === "attention") return Theme.danger
+        if (state === "look") return Theme.warning
+        if (state === "ok") return Theme.success
+        return Theme.muted
+    }
+    function markGlyph(state) {
+        if (state === "attention") return "\u2715"
+        if (state === "look") return "!"
+        if (state === "ok") return "\u2713"
+        return "?"
+    }
 
     function sourceLabel(source) {
         if (source === "heroic") return "Heroic"
@@ -53,7 +94,9 @@ RowLayout {
         var q = query.toLowerCase()
         var src = sourceFilter
         return library.games.filter(function (g) {
-            if (src !== "all" && (g.source || "steam") !== src) return false
+            if (src === "attention") {
+                if (!page.marked(g)) return false
+            } else if (src !== "all" && (g.source || "steam") !== src) return false
             if (q.length > 0 && g.name.toLowerCase().indexOf(q) < 0) return false
             return true
         })
@@ -71,6 +114,8 @@ RowLayout {
     onQueryChanged: refilter(false)
     onSourceFilterChanged: refilter(false)
     Component.onCompleted: refilter(false)
+    // the attention filter follows the marks as a scan fills them in
+    onStatusesChanged: if (page.sourceFilter === "attention") page.refilter(true)
 
     // selecting a game drives the launch-options + game-tools controllers
     Connections {
@@ -147,11 +192,13 @@ RowLayout {
                 }
             }
 
-            // source filter (only shown when there's more than one source)
+            // source filter (shown when there's more than one source, or a game
+            // needs attention)
             Flow {
                 Layout.fillWidth: true
                 spacing: Theme.spaceXs
                 visible: library.count > (library.sourceCounts.steam || 0)
+                         || page.attentionCount > 0 || page.sourceFilter === "attention"
                 Repeater {
                     model: [
                         { k: "all", l: "All", n: library.count },
@@ -167,6 +214,53 @@ RowLayout {
                         active: page.sourceFilter === modelData.k
                         Accessible.name: "Show " + modelData.l + " games (" + modelData.n + ")"
                         onClicked: page.sourceFilter = modelData.k
+                    }
+                }
+                PsChip {
+                    id: attentionChip
+                    visible: page.attentionCount > 0 || page.sourceFilter === "attention"
+                    text: "Needs attention " + page.attentionCount
+                    active: page.sourceFilter === "attention"
+                    Accessible.name: "Show the games that need attention (" + page.attentionCount + ")"
+                    onClicked: page.sourceFilter = "attention"
+                }
+            }
+
+            // a problem with this computer touches every game: one line, details on the System page
+            Rectangle {
+                id: pcLine
+                Layout.fillWidth: true
+                visible: page.pcProblem !== null
+                implicitHeight: pcRow.implicitHeight + 2 * Theme.spaceXs
+                radius: Theme.radiusSm
+                color: Theme.warningSurface
+                border.width: 1
+                border.color: Theme.warningBorder
+                RowLayout {
+                    id: pcRow
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: Theme.spaceSm
+                    anchors.rightMargin: Theme.spaceXs
+                    spacing: Theme.spaceSm
+                    Text {
+                        Layout.fillWidth: true
+                        text: "This PC: " + (page.pcProblem ? page.pcProblem.title : "")
+                        elide: Text.ElideRight
+                        color: Theme.warning
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fsCaption
+                        font.weight: Font.DemiBold
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
+                    }
+                    PsButton {
+                        text: "Details"
+                        primary: false
+                        implicitHeight: 28
+                        Accessible.name: "Show the details on the System page"
+                        onClicked: page.systemPageRequested()
                     }
                 }
             }
@@ -191,7 +285,8 @@ RowLayout {
                              ? "No installed games found."
                              : "No games found. ProtonShift looked for Steam, Heroic and Lutris libraries.")
                           : (page.query.length > 0 ? "No games match “" + page.query + "”."
-                                                   : "No " + page.sourceLabel(page.sourceFilter) + " games.")
+                             : (page.sourceFilter === "attention" ? "No game needs attention."
+                                : "No " + page.sourceLabel(page.sourceFilter) + " games."))
                 }
 
                 ListView {
@@ -226,7 +321,14 @@ RowLayout {
                         width: ListView.view.width
                         height: 52
                         radius: Theme.radiusSm
-                        property bool current: modelData.appId === library.selectedAppId
+                        property bool current: gameRow.modelData.appId === library.selectedAppId
+                        // the game's health mark: a dot for "won't start" and "worth a look" only
+                        readonly property var mark: page.healthOf(gameRow.modelData)
+                        readonly property bool markShown: gameRow.mark !== undefined
+                                                          && (gameRow.mark.state === "attention" || gameRow.mark.state === "look")
+                        Accessible.role: Accessible.ListItem
+                        Accessible.name: gameRow.modelData.name
+                        Accessible.description: gameRow.markShown ? gameRow.mark.headline : ""
                         color: current ? Theme.surfaceElevated
                                        : (rowMouse.containsMouse ? Theme.surface : "transparent")
                         border.width: current ? 1 : 0
@@ -268,7 +370,7 @@ RowLayout {
                                 spacing: 1
                                 Text {
                                     Layout.fillWidth: true
-                                    text: modelData.name
+                                    text: gameRow.modelData.name
                                     elide: Text.ElideRight
                                     color: Theme.text
                                     font.family: Theme.fontFamily
@@ -276,7 +378,7 @@ RowLayout {
                                     font.weight: Font.Medium
                                 }
                                 Text {
-                                    text: modelData.idLabel
+                                    text: gameRow.modelData.idLabel
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
                                     color: Theme.faint
@@ -285,9 +387,18 @@ RowLayout {
                                 }
                             }
 
+                            // health mark (colour plus the row's accessible description)
+                            Rectangle {
+                                visible: gameRow.markShown
+                                implicitWidth: 8
+                                implicitHeight: 8
+                                radius: 4
+                                color: gameRow.markShown && gameRow.mark.state === "attention" ? Theme.danger : Theme.warning
+                            }
+
                             // source badge for non-Steam games
                             Rectangle {
-                                visible: modelData.source !== "steam"
+                                visible: gameRow.modelData.source !== "steam"
                                 implicitWidth: srcBadge.implicitWidth + 12
                                 implicitHeight: 18
                                 radius: 9
@@ -297,7 +408,7 @@ RowLayout {
                                 Text {
                                     id: srcBadge
                                     anchors.centerIn: parent
-                                    text: page.sourceLabel(modelData.source)
+                                    text: page.sourceLabel(gameRow.modelData.source)
                                     color: Theme.primaryBright
                                     font.family: Theme.fontFamily
                                     font.pixelSize: 10
@@ -306,7 +417,7 @@ RowLayout {
                             }
 
                             Rectangle {
-                                visible: modelData.hasPrefix
+                                visible: gameRow.modelData.hasPrefix
                                 implicitWidth: prefixLbl.implicitWidth + 12
                                 implicitHeight: 18
                                 radius: 9
@@ -348,6 +459,12 @@ RowLayout {
         // "proton" | "wine" | "none" (Linux-native: no prefix to manage)
         property string prefixKind: library.selected.prefixKind || "proton"
         property string prefixWord: prefixKind === "proton" ? "Proton prefix" : "Wine prefix"
+        // the selected game's health, for the status strip under the header
+        readonly property var gameHealth: page.healthOf(page.selectedGame)
+        readonly property string healthState: detailCard.gameHealth !== undefined ? detailCard.gameHealth.state : ""
+        readonly property bool checking: detailCard.gameHealth === undefined && page.healthScanning
+        readonly property string healthText: detailCard.gameHealth !== undefined ? detailCard.gameHealth.headline
+                                             : (detailCard.checking ? "Checking…" : "Not checked")
 
         // placeholder
         Text {
@@ -425,6 +542,72 @@ RowLayout {
                 }
             }
 
+            // ===== status first: what is wrong with this game, and the way to find out more =====
+            Rectangle {
+                id: statusStrip
+                Layout.fillWidth: true
+                implicitHeight: stripRow.implicitHeight + 2 * Theme.spaceSm
+                radius: Theme.radiusSm
+                color: detailCard.healthState === "attention" ? Theme.dangerSurface
+                       : (detailCard.healthState === "look" ? Theme.warningSurface : Theme.bgDeep)
+                border.width: 1
+                border.color: detailCard.healthState === "attention" ? Theme.danger
+                              : (detailCard.healthState === "look" ? Theme.warningBorder : Theme.border)
+                Accessible.role: Accessible.StaticText
+                Accessible.name: "Status: " + detailCard.healthText
+
+                RowLayout {
+                    id: stripRow
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: Theme.space
+                    anchors.rightMargin: Theme.spaceSm
+                    spacing: Theme.spaceSm
+
+                    BusyIndicator {
+                        visible: detailCard.checking
+                        running: detailCard.checking
+                        implicitWidth: 20
+                        implicitHeight: 20
+                    }
+                    // state mark: a glyph in the state's tone (the text beside it says the same)
+                    Rectangle {
+                        visible: detailCard.healthState.length > 0
+                        implicitWidth: 20
+                        implicitHeight: 20
+                        radius: 10
+                        color: "transparent"
+                        border.width: 1
+                        border.color: page.markTone(detailCard.healthState)
+                        Text {
+                            anchors.centerIn: parent
+                            text: page.markGlyph(detailCard.healthState)
+                            color: page.markTone(detailCard.healthState)
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 11
+                            font.bold: true
+                        }
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: detailCard.healthText
+                        wrapMode: Text.WordWrap
+                        color: detailCard.healthState === "attention" ? Theme.danger
+                               : (detailCard.healthState === "look" ? Theme.warning
+                                  : (detailCard.healthState === "ok" ? Theme.success : Theme.muted))
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fsSmall
+                        font.weight: Font.DemiBold
+                    }
+                    PsButton {
+                        text: "Diagnose"
+                        Accessible.name: "Diagnose why this game may not start or run well"
+                        onClicked: diagnoseDialog.open()
+                    }
+                }
+            }
+
             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.border }
 
             PsSectionHeader { Layout.fillWidth: true; text: "Paths" }
@@ -462,6 +645,19 @@ RowLayout {
                         }
                     }
                 }
+            }
+
+            // ===== everything below tunes the game; the sections keep their order =====
+            Rectangle { Layout.fillWidth: true; Layout.topMargin: Theme.spaceSm; implicitHeight: 1; color: Theme.border }
+            Text {
+                Layout.fillWidth: true
+                text: "Tune this game"
+                color: Theme.text
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fsTitle
+                font.weight: Font.Bold
+                Accessible.role: Accessible.Heading
+                Accessible.name: text
             }
 
             // ===== Steam + Non-Steam shortcuts: Proton; Steam only: launch options + presets =====
@@ -938,17 +1134,12 @@ RowLayout {
             PsSectionHeader {
                 Layout.fillWidth: true
                 text: "Per-game tools"
-                subtitle: detailCard.isSteam ? "Diagnose, Proton log, overrides, Winetricks, profiles and save backups"
-                                             : "Diagnose why it won't start, or install Windows components into its prefix"
+                subtitle: detailCard.isSteam ? "Proton log, overrides, Winetricks, profiles and save backups"
+                                             : "Install Windows components into its prefix"
             }
             Flow {
                 Layout.fillWidth: true
                 spacing: Theme.spaceSm
-                PsButton {
-                    text: "Diagnose"
-                    Accessible.name: "Diagnose why this game may not start or run well"
-                    onClicked: diagnoseDialog.open()
-                }
                 PsButton {
                     text: "Proton log…"
                     primary: false
@@ -1807,7 +1998,7 @@ RowLayout {
         id: diagnoseDialog
         controller: diagnose
         soundPlayer: sounds
-        game: library.selected
+        game: page.selectedGame
         launchDirty: launch.dirty
         protondbTier: (library.selected.source === "steam" && protondb.enabled && protondb.loaded) ? protondb.tierLabel : ""
         onOpenLogRequested: {

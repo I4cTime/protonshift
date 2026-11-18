@@ -23,6 +23,9 @@ class LaunchOptionsController(QObject):
 
     protonChanged = Signal()
     protonStatusChanged = Signal()
+    # The launch options or the Proton build of a game were written to Steam's
+    # files (app_id). app.py rescans that game's health on it.
+    settingsWritten = Signal(str)
 
     _loadResult = Signal(str, bool, str)  # app_id, ok, value
     _saveResult = Signal(str, bool)  # app_id, ok
@@ -294,6 +297,8 @@ class LaunchOptionsController(QObject):
         self.protonStatusChanged.emit()
 
     def _on_proton_saved(self, app_id: str, ok: bool, tool_name: str) -> None:
+        if ok:
+            self.settingsWritten.emit(app_id)
         if app_id != self._app_id:
             return
         if ok:
@@ -338,6 +343,8 @@ class LaunchOptionsController(QObject):
         self.dirtyChanged.emit()
 
     def _on_saved(self, app_id: str, ok: bool) -> None:
+        if ok:
+            self.settingsWritten.emit(app_id)
         if app_id != self._app_id:
             return
         if ok:
