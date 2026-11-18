@@ -7,9 +7,12 @@ import App
 
 // Diagnose: one ranked list of the reasons a game may not start or run well,
 // each with its evidence and, where the fix is mechanical, a previewed
-// one-click fix that can be undone. The page hands in the game, the
-// controller (`diagnose`) and the sound player; everything else is read from
-// the controller, which only ever gives plain rows and maps.
+// one-click fix that can be undone. Works for every launcher: Steam games and
+// Heroic games can be fixed, a Non-Steam shortcut's fix is copied, and a
+// Lutris game only ever gets the steps (ProtonShift never writes Lutris).
+// The page hands in the game, the controller (`diagnose`) and the sound
+// player; everything else is read from the controller, which only ever gives
+// plain rows and maps.
 PsDialog {
     id: dlg
     objectName: "diagnoseDialog"
@@ -29,12 +32,20 @@ PsDialog {
 
     // --- derived --------------------------------------------------------------
     readonly property string gameId: dlg.game.appId || ""
-    readonly property bool isShortcut: (dlg.game.source || "") === "shortcut"
+    readonly property string source: dlg.game.source || "steam"
+    readonly property bool isShortcut: dlg.source === "shortcut"
+    readonly property bool isSteam: dlg.source === "steam"
     readonly property bool isNative: (dlg.game.prefixKind || "") === "none"
     readonly property bool ready: dlg.controller !== null
     readonly property bool running: dlg.ready && dlg.controller.running
     readonly property bool busy: dlg.ready && dlg.controller.busy
-    readonly property bool steamRunning: dlg.ready && dlg.controller.steamRunning === "yes"
+    // the report on screen is about this game (not one left over from before)
+    readonly property bool current: dlg.ready && dlg.controller.source === dlg.source
+                                    && dlg.controller.appId === dlg.gameId
+    readonly property bool launcherRunning: dlg.current && dlg.controller.launcherRunning
+    readonly property string launcherName: dlg.ready ? dlg.controller.launcherName : "Steam"
+    readonly property string settingsReason: dlg.current ? dlg.controller.settingsReason : ""
+    readonly property string readOnlyReason: dlg.current ? dlg.controller.readOnlyReason : ""
     readonly property var preview: dlg.ready ? dlg.controller.preview : ({})
     // a result sound for a run the user started (not the re-run after a fix)
     property bool announce: false
@@ -82,14 +93,18 @@ PsDialog {
         if (!dlg.ready || dlg.gameId.length === 0)
             return
         dlg.announce = true
-        dlg.controller.run(dlg.gameId, dlg.game.installPath || "", dlg.game.compatdataPath || "",
-                           dlg.isShortcut, dlg.isShortcut ? (dlg.game.launchOptions || "") : "",
-                           dlg.isNative, dlg.protondbTier)
+        dlg.controller.run(dlg.game, dlg.protondbTier)
+    }
+    function launcherWarning() {
+        if (dlg.source === "heroic")
+            return "Heroic is open. It may not notice this change until it restarts, and it can overwrite it. Close Heroic first, or apply anyway."
+        return "Steam is running. It rewrites its settings when it closes, so a fix applied now can be lost. Quit Steam first."
     }
 
     onOpened: { dlg.showOk = false; dlg.runDiagnosis() }
     // another game selected while open: diagnose that one, never show the old list
     onGameIdChanged: if (dlg.opened) { dlg.showOk = false; dlg.runDiagnosis() }
+    onSourceChanged: if (dlg.opened) { dlg.showOk = false; dlg.runDiagnosis() }
     onClosed: if (dlg.ready) dlg.controller.clearPreview()
 
     Connections {
@@ -212,7 +227,8 @@ PsDialog {
                     color: dlg.running ? Theme.muted
                            : (dlg.ready && dlg.controller.error.length > 0 ? Theme.danger
                               : (dlg.ready && dlg.controller.hasBlocking ? Theme.danger
-                                 : (dlg.ready && dlg.controller.counts.likely > 0 ? Theme.text : Theme.success)))
+                                 : (dlg.ready && dlg.controller.counts.likely > 0 ? Theme.text
+                                    : (dlg.settingsReason.length > 0 ? Theme.muted : Theme.success))))
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fsBody
                     font.weight: Font.DemiBold
@@ -232,11 +248,16 @@ PsDialog {
 
             // ===== 2. banners ==================================================
             Banner {
-                visible: dlg.steamRunning && dlg.ready && dlg.controller.canApply
-                text: "Steam is running. It rewrites its settings when it closes, so a fix applied now can be lost. Quit Steam first."
+                // the game's own settings could not be read: say so before anything else
+                visible: !dlg.running && dlg.settingsReason.length > 0
+                text: dlg.settingsReason + ". ProtonShift cannot tell whether this game's own settings are fine."
             }
             Banner {
-                visible: dlg.launchDirty && !dlg.isShortcut
+                visible: dlg.launcherRunning && dlg.ready && dlg.controller.canApply
+                text: dlg.launcherWarning()
+            }
+            Banner {
+                visible: dlg.launchDirty && dlg.isSteam
                 text: "You have unsaved launch options. Diagnose looked at what is saved in Steam."
             }
             Banner {
@@ -259,6 +280,7 @@ PsDialog {
                 var chrome = 2 * Theme.spaceLg + Theme.spaceLg + Theme.space + Theme.fsTitle * 1.6
                              + (dlg.subtitle.length > 0 ? Theme.fsCaption * 1.5 : 0) + 1 + 2 * Theme.spaceLg
                 var rest = top.implicitHeight + undoBar.implicitHeight * (undoBar.visible ? 1 : 0)
+                           + (readOnlyLine.visible ? readOnlyLine.implicitHeight + content.spacing : 0)
                            + footer.implicitHeight + 3 * content.spacing
                 return Math.max(160, avail - chrome - rest)
             }
@@ -345,6 +367,8 @@ PsDialog {
                                 required property var modelData
                                 readonly property var finding: row.modelData
                                 readonly property bool previewing: dlg.preview.findingId === row.finding.id
+                                // a Lutris game is never written, so it never offers a fix
+                                readonly property bool fixable: row.finding.canApply && dlg.readOnlyReason.length === 0
                                 Layout.fillWidth: true
                                 implicitHeight: rowLayout.implicitHeight + 2 * Theme.spaceSm
                                 radius: Theme.radiusSm
@@ -460,7 +484,7 @@ PsDialog {
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            visible: row.finding.source.length > 0 || (row.finding.canApply && !row.previewing)
+                                            visible: row.finding.source.length > 0 || (row.fixable && !row.previewing)
                                             spacing: Theme.spaceSm
                                             LinkText {
                                                 visible: row.finding.source.length > 0
@@ -469,7 +493,7 @@ PsDialog {
                                             }
                                             Item { Layout.fillWidth: true }
                                             PsButton {
-                                                visible: row.finding.canApply && !row.previewing
+                                                visible: row.fixable && !row.previewing
                                                 text: "Fix this"
                                                 primary: false
                                                 implicitHeight: 32
@@ -507,42 +531,53 @@ PsDialog {
                                                     font.weight: Font.Bold
                                                 }
 
-                                                // launch options before and after
-                                                Text {
-                                                    visible: row.previewing && dlg.preview.launchChanged === true
-                                                    text: "Launch options now"
-                                                    color: Theme.faint
-                                                    font.family: Theme.fontFamily
-                                                    font.pixelSize: Theme.fsCaption
-                                                }
-                                                MonoBlock {
-                                                    visible: row.previewing && dlg.preview.launchChanged === true
-                                                    quiet: (dlg.preview.beforeLaunch || "").length === 0
-                                                    text: (dlg.preview.beforeLaunch || "").length > 0 ? dlg.preview.beforeLaunch : "Nothing set"
-                                                }
-                                                Text {
-                                                    visible: row.previewing && dlg.preview.launchChanged === true
-                                                    text: "After the fix"
-                                                    color: Theme.faint
-                                                    font.family: Theme.fontFamily
-                                                    font.pixelSize: Theme.fsCaption
-                                                }
-                                                MonoBlock {
-                                                    visible: row.previewing && dlg.preview.launchChanged === true
-                                                    quiet: (dlg.preview.afterLaunch || "").length === 0
-                                                    text: (dlg.preview.afterLaunch || "").length > 0 ? dlg.preview.afterLaunch : "Nothing set"
-                                                }
+                                                // each setting the fix changes, before and after
+                                                Repeater {
+                                                    model: row.previewing ? (dlg.preview.rows || []) : []
+                                                    delegate: ColumnLayout {
+                                                        id: change
+                                                        required property var modelData
+                                                        Layout.fillWidth: true
+                                                        visible: change.modelData.changed === true
+                                                        spacing: Theme.spaceXs
 
-                                                // Proton build before and after
-                                                Text {
-                                                    Layout.fillWidth: true
-                                                    visible: row.previewing && dlg.preview.protonChanged === true
-                                                    wrapMode: Text.Wrap
-                                                    text: "Proton build: " + ((dlg.preview.beforeProton || "").length > 0 ? dlg.preview.beforeProton : "Steam's default")
-                                                          + "  →  " + ((dlg.preview.afterProton || "").length > 0 ? dlg.preview.afterProton : "Steam's default")
-                                                    color: Theme.text
-                                                    font.family: Theme.monoFamily
-                                                    font.pixelSize: Theme.fsCaption
+                                                        // a build name: one line
+                                                        Text {
+                                                            Layout.fillWidth: true
+                                                            visible: change.modelData.line === true
+                                                            wrapMode: Text.Wrap
+                                                            text: change.modelData.label + ": " + change.modelData.before
+                                                                  + "  \u2192  " + change.modelData.after
+                                                            color: Theme.text
+                                                            font.family: Theme.monoFamily
+                                                            font.pixelSize: Theme.fsCaption
+                                                        }
+                                                        // a line of settings: now, then after the fix
+                                                        Text {
+                                                            visible: change.modelData.line !== true
+                                                            text: change.modelData.label + " now"
+                                                            color: Theme.faint
+                                                            font.family: Theme.fontFamily
+                                                            font.pixelSize: Theme.fsCaption
+                                                        }
+                                                        MonoBlock {
+                                                            visible: change.modelData.line !== true
+                                                            quiet: change.modelData.before.length === 0
+                                                            text: change.modelData.before.length > 0 ? change.modelData.before : "Nothing set"
+                                                        }
+                                                        Text {
+                                                            visible: change.modelData.line !== true
+                                                            text: "After the fix"
+                                                            color: Theme.faint
+                                                            font.family: Theme.fontFamily
+                                                            font.pixelSize: Theme.fsCaption
+                                                        }
+                                                        MonoBlock {
+                                                            visible: change.modelData.line !== true
+                                                            quiet: change.modelData.after.length === 0
+                                                            text: change.modelData.after.length > 0 ? change.modelData.after : "Nothing set"
+                                                        }
+                                                    }
                                                 }
 
                                                 Text {
@@ -629,7 +664,7 @@ PsDialog {
                                                     }
                                                     PsButton {
                                                         visible: dlg.preview.mode === "apply"
-                                                        text: dlg.steamRunning ? "Apply anyway" : "Apply"
+                                                        text: dlg.launcherRunning ? "Apply anyway" : "Apply"
                                                         implicitHeight: 32
                                                         enabled: !dlg.busy && !dlg.running
                                                         sound: ""   // the result chimes when the write finishes
@@ -736,6 +771,20 @@ PsDialog {
             }
         }
 
+        // a launcher ProtonShift only reads: one quiet line
+        Text {
+            id: readOnlyLine
+            Layout.fillWidth: true
+            visible: dlg.readOnlyReason.length > 0
+            wrapMode: Text.WordWrap
+            text: dlg.readOnlyReason
+            color: Theme.faint
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fsCaption
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+
         // ===== 7. footer =======================================================
         RowLayout {
             id: footer
@@ -767,7 +816,8 @@ PsDialog {
             PsButton {
                 text: "Open log"
                 primary: false
-                visible: !dlg.isShortcut && !dlg.isNative
+                // the Proton log dialog reads Steam's log; other launchers keep their own
+                visible: dlg.isSteam && !dlg.isNative
                 Accessible.name: "Open the Proton log for this game"
                 onClicked: dlg.openLogRequested()
             }

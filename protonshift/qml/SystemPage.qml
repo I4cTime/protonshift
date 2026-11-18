@@ -3,10 +3,17 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import App
 
-// System dashboard: GPU, power profile, session/host info. `system` controller.
+// System dashboard: GPU, power profile, session/host info (`system`
+// controller), and whether this PC is ready to run games (`healthCtl`, the
+// HealthController handed in by main.qml).
 ColumnLayout {
     id: page
     spacing: Theme.spaceLg
+
+    property var healthCtl: null
+    readonly property var pcChecks: page.healthCtl ? page.healthCtl.pcChecks : []
+    readonly property bool pcChecked: page.healthCtl !== null && page.healthCtl.pcChecked
+
 
     function tempColor(t) {
         if (t < 0) return Theme.muted
@@ -28,7 +35,10 @@ ColumnLayout {
         }
         PsButton {
             text: "Refresh"; primary: false
-            onClicked: system.refresh()
+            onClicked: {
+                system.refresh()
+                if (page.healthCtl) page.healthCtl.refreshPc()
+            }
         }
     }
 
@@ -260,6 +270,97 @@ ColumnLayout {
                             color: Theme.text
                             font.family: Theme.monoFamily
                             font.pixelSize: Theme.fsSmall
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- game readiness: the checks every game on this PC depends on ----------
+    PsCard {
+        Layout.fillWidth: true
+        Layout.preferredHeight: readyCol.implicitHeight + 2 * Theme.spaceLg
+        ColumnLayout {
+            id: readyCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Theme.spaceLg
+            spacing: Theme.space
+            PsSectionHeader {
+                Layout.fillWidth: true
+                text: "Game readiness"
+                subtitle: "What every game on this PC needs"
+            }
+            Text {
+                visible: !page.pcChecked || page.pcChecks.length === 0
+                text: page.pcChecked ? "Could not check this PC." : "Checking…"
+                color: Theme.faint
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fsSmall
+            }
+            Repeater {
+                model: page.pcChecks
+                delegate: RowLayout {
+                    id: checkRow
+                    required property var modelData
+                    readonly property string checkState: checkRow.modelData.state
+                    readonly property color tone: checkRow.checkState === "ok" ? Theme.success
+                                                  : (checkRow.checkState === "problem" ? Theme.danger : Theme.muted)
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceSm
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: (checkRow.checkState === "ok" ? "Fine" : (checkRow.checkState === "problem" ? "Problem" : "Could not check"))
+                                     + ": " + checkRow.modelData.title
+                    Accessible.description: checkRow.modelData.detail
+                    // state mark: glyph and tone (the accessible name says it in words)
+                    Rectangle {
+                        Layout.alignment: Qt.AlignTop
+                        implicitWidth: 20
+                        implicitHeight: 20
+                        radius: 10
+                        color: "transparent"
+                        border.width: 1
+                        border.color: checkRow.tone
+                        Text {
+                            anchors.centerIn: parent
+                            text: checkRow.checkState === "ok" ? "\u2713" : (checkRow.checkState === "problem" ? "\u2715" : "?")
+                            color: checkRow.tone
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 11
+                            font.bold: true
+                        }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Text {
+                            Layout.fillWidth: true
+                            text: checkRow.modelData.title
+                            wrapMode: Text.WordWrap
+                            color: Theme.text
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fsSmall
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            visible: checkRow.modelData.detail.length > 0
+                            text: checkRow.modelData.detail
+                            wrapMode: Text.WordWrap
+                            color: Theme.muted
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fsCaption
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            visible: checkRow.modelData.fix.length > 0
+                            text: "What to do: " + checkRow.modelData.fix
+                            wrapMode: Text.WordWrap
+                            color: Theme.text
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fsCaption
                         }
                     }
                 }
