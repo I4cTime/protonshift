@@ -258,7 +258,7 @@ class FixPackController(QObject):
         if job in _CHECKS:
             self._checkStarted.emit()
             when = time.time()
-            result = fix_pack_updates.check()
+            result = fix_pack_updates.check(automatic=(job == "maybe"))
             outcome = {"outcome": result.outcome, "message": result.message, "time": when}
         elif job == "reset":
             removed = fix_pack_updates.reset()

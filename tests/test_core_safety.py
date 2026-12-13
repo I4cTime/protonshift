@@ -652,15 +652,62 @@ def test_an_oversize_pack_is_refused_and_never_stored(pack_home: Path) -> None:
     assert not (fix_pack_updates.store_dir() / "pack.json").exists()
 
 
-@pytest.mark.parametrize("revision", ["2026.11.5", "2026.11.4", "2025.12.9", "2026.10.99"])
-def test_only_a_higher_revision_is_taken(pack_home: Path, revision: str) -> None:
-    from protonshift.core import fix_pack, fix_pack_updates
+def _revisions() -> dict[str, str]:
+    """Older, equal and higher revisions, all built from the bundled one."""
+    from protonshift.core import fix_pack
 
-    assert fix_pack.load_bundled_pack().revision == "2026.11.5"
-    result = fix_pack_updates.check(fetch=lambda: _published(revision), now=10.0)
+    bundled = fix_pack.load_bundled_pack().revision
+    year, month, _ = fix_pack.revision_key(bundled)
+    return {"equal": bundled, "older-year": f"{year - 1}.12.9", "older-month-high-n": f"{year - 1}.{month:02d}.99"}
+
+
+@pytest.mark.parametrize("kind", ["equal", "older-year", "older-month-high-n"])
+def test_only_a_higher_revision_is_taken(pack_home: Path, kind: str) -> None:
+    from protonshift.core import fix_pack_updates
+
+    result = fix_pack_updates.check(fetch=lambda: _published(_revisions()[kind]), now=10.0)
     assert result.outcome == "current"
     assert fix_pack_updates.active_pack().origin == "bundled"
     assert not (fix_pack_updates.store_dir() / "pack.json").exists()
+
+
+@pytest.mark.parametrize("number", ["12345", "9" * 5000])
+def test_a_revision_number_is_bounded_to_four_digits(pack_home: Path, number: str) -> None:
+    from protonshift.core import fix_pack, fix_pack_updates
+
+    revision = f"{fix_pack.revision_key(fix_pack.load_bundled_pack().revision)[0] + 1}.01.{number}"
+    with pytest.raises(fix_pack.PackError):
+        fix_pack.revision_key(revision)
+    result = fix_pack_updates.check(fetch=lambda: _published(revision), now=10.0)
+    assert result.outcome == "refused"
+    assert (fix_pack_updates.store_dir() / "state.json").is_file()
+    assert fix_pack_updates.active_pack().origin == "bundled"
+
+
+def test_the_revision_that_was_left_is_not_taken_by_an_automatic_check(pack_home: Path) -> None:
+    from protonshift.core import fix_pack, fix_pack_updates
+
+    year = fix_pack.revision_key(fix_pack.load_bundled_pack().revision)[0]
+    body = _published(f"{year + 1}.01.1")
+    assert fix_pack_updates.check(fetch=lambda: body, now=10.0).outcome == "updated"
+    assert fix_pack_updates.reset() is True
+    assert fix_pack_updates.check(fetch=lambda: body, now=20.0, automatic=True).outcome == "current"
+    assert fix_pack_updates.active_pack().origin == "bundled"
+    # "Check now" takes the revision that was left
+    assert fix_pack_updates.check(fetch=lambda: body, now=30.0).outcome == "updated"
+
+
+@pytest.mark.parametrize("text", [
+    "www\u200b.example.org", "ww\u00adw.example.org", "https\u200b://example.org", "ht\u2060tps://example.org",
+    "\uff57\uff57\uff57.example.org", "\uff48\uff54\uff54\uff50\uff53://example.org",
+])
+def test_a_disguised_web_address_is_refused_in_pack_text(text: str) -> None:
+    with pytest.raises(PackError):
+        parse_rule({**_pack_rule(), "title": text})
+    with pytest.raises(PackError):
+        parse_rule({**_pack_rule(), "cause": text})
+    with pytest.raises(PackError):
+        parse_rule(_pack_rule({"type": "manual", "text": text}))
 
 
 def test_a_pack_with_a_forbidden_rule_does_not_become_the_only_rules(pack_home: Path) -> None:

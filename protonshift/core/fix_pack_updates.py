@@ -156,8 +156,8 @@ def active_pack() -> ActivePack:
 # state
 # --------------------------------------------------------------------------- #
 
-def _read_state(now: float | None = None) -> dict[str, Any]:
-    """The last attempt as ``{"time", "outcome", "message"}``; ``{}`` when unknown."""
+def _read_raw_state() -> dict[str, Any]:
+    """The state file as a dict, size-capped; ``{}`` when missing or unreadable."""
     path = store_dir() / _STATE_FILE
     try:
         if path.is_symlink():
@@ -169,8 +169,22 @@ def _read_state(now: float | None = None) -> dict[str, Any]:
         data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         return {}
-    if not isinstance(data, dict):
-        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _left_revision() -> str:
+    """The revision the user went back from, or "" (it needs no other state field)."""
+    left = _read_raw_state().get("left")
+    try:
+        fix_pack.revision_key(left)  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 - a bad value is no value, and the state must still be written
+        return ""
+    return str(left)
+
+
+def _read_state(now: float | None = None) -> dict[str, Any]:
+    """The last attempt as ``{"time", "outcome", "message"}``; ``{}`` when unknown."""
+    data = _read_raw_state()
     when = data.get("time")
     outcome = data.get("outcome")
     message = data.get("message")
@@ -187,12 +201,19 @@ def _read_state(now: float | None = None) -> dict[str, Any]:
     return {"time": float(when), "outcome": outcome[:40], "message": message[:_MAX_MESSAGE]}
 
 
-def _write_state(when: float, outcome: str, message: str) -> None:
-    """Best effort: a state file that cannot be written never fails a check."""
+def _write_state(when: float, outcome: str, message: str, *, left: str | None = None) -> None:
+    """Best effort: a state file that cannot be written never fails a check.
+
+    The revision the user left is carried forward unless ``left`` is given
+    ("" clears it).
+    """
     with contextlib.suppress(OSError, ValueError):
         base = store_dir()
         base.mkdir(parents=True, exist_ok=True)
-        payload = {"time": when, "outcome": outcome, "message": message}
+        payload: dict[str, Any] = {"time": when, "outcome": outcome, "message": message}
+        kept = _left_revision() if left is None else left
+        if kept:
+            payload["left"] = kept
         atomic_write_text(base / _STATE_FILE, json.dumps(payload, indent=2) + "\n")
 
 
@@ -204,11 +225,11 @@ class CheckResult:
     skipped: int = 0  # rules of the accepted pack this app dropped
 
 
-def _finish(when: float, outcome: str, message: str, *, skipped: int = 0) -> CheckResult:
+def _finish(when: float, outcome: str, message: str, *, skipped: int = 0, left: str | None = None) -> CheckResult:
     # A refusal quotes the loader, which can quote the downloaded file: keep it short and printable.
     message = "".join(ch if ch.isprintable() else " " for ch in message)[:_MAX_MESSAGE]
     revision = active_pack().pack.revision
-    _write_state(when, outcome, message)
+    _write_state(when, outcome, message, left=left)
     return CheckResult(outcome, revision, message, skipped)
 
 
@@ -227,9 +248,23 @@ def _incoming(body: bytes) -> tuple[fix_pack.Pack, Path]:
         raise
 
 
-def check(*, fetch: Callable[[], bytes] = fetch, now: float | None = None) -> CheckResult:
-    """Look for a newer pack and keep it when the contract allows. Never raises."""
+def check(
+    *, fetch: Callable[[], bytes] = fetch, now: float | None = None, automatic: bool = False
+) -> CheckResult:
+    """Look for a newer pack and keep it when the contract allows. Never raises.
+
+    An ``automatic`` check does not take the revision the user went back from
+    (see :func:`reset`), only a higher one; "Check now" takes any revision
+    higher than the pack in use.
+    """
     when = time.time() if now is None else now
+    try:
+        return _check(fetch, when, automatic)
+    except Exception:  # noqa: BLE001 - the promise is a recorded state, whatever went wrong
+        return _finish(when, "failed", "The check failed. Try again later.")
+
+
+def _check(fetch: Callable[[], bytes], when: float, automatic: bool) -> CheckResult:
     try:
         body = fetch()
     except FetchError as exc:
@@ -249,8 +284,17 @@ def check(*, fetch: Callable[[], bytes] = fetch, now: float | None = None) -> Ch
 
     try:
         in_use = active_pack().pack
-        if fix_pack.revision_key(pack.revision) <= _key(in_use.revision):
+        incoming = fix_pack.revision_key(pack.revision)
+        if incoming <= _key(in_use.revision):
             return _finish(when, "current", "You have the newest fixes.")
+        left = _left_revision()
+        if automatic and left and incoming <= _key(left):
+            return _finish(
+                when,
+                "current",
+                f'Revision {pack.revision} is not used because you went back to the built-in fixes. '
+                '"Check now" takes it again.',
+            )
         if not pack.rules:
             return _finish(when, "refused", "The downloaded fixes held no usable rule and were not used.")
         try:
@@ -262,7 +306,7 @@ def check(*, fetch: Callable[[], bytes] = fetch, now: float | None = None) -> Ch
         if skipped:
             noun = "rule needs" if skipped == 1 else "rules need"
             message += f" {skipped} {noun} a newer ProtonShift and was skipped."
-        return _finish(when, "updated", message, skipped=skipped)
+        return _finish(when, "updated", message, skipped=skipped, left="")
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -309,17 +353,24 @@ def due(now: float | None = None) -> bool:
 
 
 def reset() -> bool:
-    """Delete the downloaded pack. True when one was removed."""
+    """Delete the downloaded pack and remember its revision. True when one was removed.
+
+    The revision is kept as ``left`` so the daily check does not bring the
+    same pack straight back.
+    """
     path = store_dir() / _PACK_FILE
     removed = False
+    left = ""
     try:
         if path.is_symlink() or path.exists():
+            with contextlib.suppress(Exception):
+                kept = _stored_pack(fix_pack.load_bundled_pack())
+                left = kept.revision if kept is not None else ""
             path.unlink()
             removed = True
     except OSError:
         return False
     if removed:
         state = _read_state()
-        if state:
-            _write_state(state["time"], "reset", "Back to the built-in fixes.")
+        _write_state(state.get("time", time.time()), "reset", "Back to the built-in fixes.", left=left or None)
     return removed
