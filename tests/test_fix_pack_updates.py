@@ -466,3 +466,12 @@ def test_fetch_asks_only_for_the_fixed_address(monkeypatch: pytest.MonkeyPatch) 
     assert calls == [(fpu.PACK_URL, 10.0), (fpu.PACK_URL, 3.0)]
     with pytest.raises(TypeError):
         fpu.fetch(url="https://example.org/")  # type: ignore[call-arg]
+
+
+def test_a_refusal_message_is_short_and_printable(home: Path) -> None:
+    # The loader's reason can quote the downloaded file; Settings shows the message.
+    odd_key = "x" * 5000 + "\x1b[31m\n"
+    result = run_check(as_bytes(pack_dict(**{odd_key: 1})))
+    assert result.outcome == "refused"
+    assert len(result.message) <= 300 and result.message.isprintable()
+    assert fpu.status().last_message == result.message

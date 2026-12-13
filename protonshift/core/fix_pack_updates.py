@@ -205,6 +205,8 @@ class CheckResult:
 
 
 def _finish(when: float, outcome: str, message: str, *, skipped: int = 0) -> CheckResult:
+    # A refusal quotes the loader, which can quote the downloaded file: keep it short and printable.
+    message = "".join(ch if ch.isprintable() else " " for ch in message)[:_MAX_MESSAGE]
     revision = active_pack().pack.revision
     _write_state(when, outcome, message)
     return CheckResult(outcome, revision, message, skipped)
