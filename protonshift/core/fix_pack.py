@@ -40,7 +40,21 @@ LAUNCHERS = ("steam", "heroic")
 DEFAULT_LAUNCHERS = ("steam",)
 
 _BUNDLED_PATH = Path(__file__).parent / "data" / "fix_pack.json"
-_MAX_PACK_BYTES = 2 * 1024 * 1024
+MAX_PACK_BYTES = 2 * 1024 * 1024
+_MAX_PACK_BYTES = MAX_PACK_BYTES  # the old name, kept for callers that use it
+# The only places a rule's ``source`` may point (docs/fix-pack.md). The link is
+# opened in the user's browser, so it stays on the sites rules are drawn from.
+SOURCE_HOSTS = frozenset({
+    "github.com",
+    "gitlab.winehq.org",
+    "bugs.winehq.org",
+    "gitlab.freedesktop.org",
+    "gitlab.steamos.cloud",
+    "help.steampowered.com",
+    "wiki.archlinux.org",
+    "docs.bazzite.gg",
+})
+_WEB_ADDRESS_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
 _MAX_ACTIONS = 6
 _MAX_LOG_PATTERN = 300
 _MIN_LITERAL_RUN = 8
@@ -184,6 +198,14 @@ def _text(value: object, where: str, max_len: int) -> str:
     return value
 
 
+def _plain_text(value: object, where: str, max_len: int) -> str:
+    """Pack text shown to the user: :func:`_text`, and no web address in it."""
+    text = _text(value, where, max_len)
+    if _WEB_ADDRESS_RE.search(text):
+        raise PackError(f"{where}: must not contain a web address")
+    return text
+
+
 def _str_list(value: object, where: str) -> list[str]:
     # An empty list is refused: ``launch_has: []`` would hold vacuously and
     # let a rule pass the "not every game" check while matching every game.
@@ -240,11 +262,17 @@ def _source(value: object) -> str:
     if any(ch.isspace() for ch in value) or _has_control(value):
         raise PackError("source: must not contain whitespace")
     try:
-        host = urlsplit(value).hostname
+        parts = urlsplit(value)
+        host = parts.hostname
+        port = parts.port
     except ValueError:
-        host = None
+        raise PackError("source: not a URL with a host") from None
     if not host:
         raise PackError("source: not a URL with a host")
+    if parts.username is not None or parts.password is not None or port is not None or "@" in parts.netloc or ":" in parts.netloc:
+        raise PackError("source: must not have a user name, password or port")
+    if host not in SOURCE_HOSTS:
+        raise PackError(f"source: {host} is not one of the allowed hosts")
     return value
 
 
@@ -515,7 +543,7 @@ def _parse_action(raw: object, where: str) -> Action:
             raise PackError(f"{where}.value: not a command name")
         return Action("remove_word", value=value)
     if kind == "manual":
-        return Action("manual", text=_text(raw["text"], f"{where}.text", 300))
+        return Action("manual", text=_plain_text(raw["text"], f"{where}.text", 300))
     return Action("default_proton")
 
 
@@ -549,8 +577,8 @@ def parse_rule(raw: object) -> Rule:
         raise PackError("id: 3 to 64 lowercase letters, digits and hyphens")
     if rule_id.startswith(_USER_ID_PREFIX):
         raise PackError(f"id: the {_USER_ID_PREFIX} prefix is kept for the user's own fixes")
-    title = _text(raw["title"], "title", 100)
-    cause = _text(raw["cause"], "cause", 400)
+    title = _plain_text(raw["title"], "title", 100)
+    cause = _plain_text(raw["cause"], "cause", 400)
     severity = raw["severity"]
     if severity not in SEVERITIES:
         raise PackError(f"severity: must be one of {', '.join(SEVERITIES)}")
@@ -667,6 +695,14 @@ def parse_pack(data: object) -> Pack:
     return Pack(revision, rules, rejected)
 
 
+def revision_key(revision: str) -> tuple[int, int, int]:
+    """The (year, month, N) of a revision, for ordering. Raises :class:`PackError`."""
+    if not isinstance(revision, str) or not _REVISION_RE.fullmatch(revision):
+        raise PackError("revision must look like YYYY.MM.N")
+    year, month, number = revision.split(".")
+    return int(year), int(month), int(number)
+
+
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     # json keeps the last of two equal keys silently; in a rule that would
     # let one reading of the file differ from another.
@@ -684,10 +720,10 @@ def load_pack(path: Path) -> Pack:
         with open(path, "rb") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                 raise PackError("pack is not a regular file")
-            raw = fh.read(_MAX_PACK_BYTES + 1)
+            raw = fh.read(MAX_PACK_BYTES + 1)
     except OSError as exc:
         raise PackError(f"cannot read the pack ({exc.strerror or exc})") from None
-    if len(raw) > _MAX_PACK_BYTES:
+    if len(raw) > MAX_PACK_BYTES:
         raise PackError("pack file is larger than 2 MB")
     try:
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)

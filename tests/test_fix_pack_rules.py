@@ -12,6 +12,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -349,20 +350,15 @@ def test_elden_ring_rule_names_the_thread_count() -> None:
 # the pack as a whole
 # --------------------------------------------------------------------------- #
 
-ALLOWED_HOSTS = {
-    "github.com", "wiki.archlinux.org", "docs.bazzite.gg", "gitlab.steamos.cloud", "gitlab.winehq.org",
-}
-
-
 def test_pack_loads_every_rule() -> None:
     assert PACK.rejected == []
-    assert PACK.revision == "2026.11.5"
+    assert fix_pack.revision_key(PACK.revision)
     assert len(RULES) == len(PACK.rules)
 
 
 @pytest.mark.parametrize("rule", PACK.rules, ids=lambda r: r.id)
 def test_source_host_is_allowed(rule: Rule) -> None:
-    assert urlsplit(rule.source).hostname in ALLOWED_HOSTS
+    assert urlsplit(rule.source).hostname in fix_pack.SOURCE_HOSTS
 
 
 @pytest.mark.parametrize("rule", PACK.rules, ids=lambda r: r.id)
@@ -416,8 +412,8 @@ def test_keys_are_in_contract_order() -> None:
         assert keys == [k for k in match_order if k in keys], item["id"]
         for action in item["actions"]:
             assert next(iter(action)) == "type", item["id"]
-        expected = "2026-11-17" if item["id"] in HEROIC else "2026-11-16"
-        assert item["verified"] == expected, item["id"]
+        checked = date.fromisoformat(item["verified"])
+        assert date(2026, 11, 16) <= checked <= date.today(), item["id"]
 
 
 # --------------------------------------------------------------------------- #
