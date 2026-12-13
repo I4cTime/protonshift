@@ -306,12 +306,16 @@ on the base branch.
    uploads `io.github.i4ctime.protonshift-<tag>.flatpak` as a release asset.
 
 The fix pack has its own path, separate from app releases: a push to `main`
-that changes `protonshift/core/data/fix_pack.json` (or a manual run from
-`main`) triggers `.github/workflows/publish-fix-pack.yml`. It runs the pack
-tests and the check command, refuses a pack whose revision is not higher
-than the published one, and commits the file as `v<version>/fix_pack.json`
-to the `fix-pack` branch, where installed apps download it (see
-"Distribution" in [docs/fix-pack.md](docs/fix-pack.md)). It never
+that changes `protonshift/core/data/fix_pack.json` or the workflow file
+itself (or a manual run from `main`) triggers
+`.github/workflows/publish-fix-pack.yml`. Two jobs: `test` installs the dev
+dependencies and runs the pack tests with a read-only token; `publish`, which
+holds the write token, installs nothing and uses nothing from `test`. It runs
+the check command with the standard library only, refuses a pack whose
+revision is not higher than the published one, and commits the file as
+`v<version>/fix_pack.json` to the `fix-pack` branch, where installed apps
+download it (see "Distribution" in [docs/fix-pack.md](docs/fix-pack.md)). A
+file identical to the published one is not published again. It never
 force-pushes.
 
 There is no AppImage, `.deb`, or `.rpm` build anymore - Flatpak is the only
