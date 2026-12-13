@@ -1437,7 +1437,8 @@ def test_user_fixes_may_hold_a_web_address(user_dir: Path) -> None:
          "key": "DXVK_HUD", "value": "fps"},
     ])
     (only,) = user_rules("570")
-    assert "https://example.org" in only.title and "www." in only.cause
+    assert only.title == "see https://example.org"
+    assert only.cause == "or www.example.org"
 
 
 def test_revision_key_orders_by_the_three_numbers() -> None:
