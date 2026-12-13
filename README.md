@@ -5,9 +5,9 @@
 <h1 align="center">ProtonShift</h1>
 
 <p align="center">
-  <b>The Linux game configuration toolkit.</b><br>
-  Steam, Heroic and Lutris in one library. Gamescope, MangoHud and ScopeBuddy<br>
-  in one editor. One native desktop app. No terminal gymnastics, no JSON spelunking.
+  <b>Your game won't start. Find out why.</b><br>
+  One ranked list of what is wrong with a Steam, Heroic or Lutris game, from its settings, its last log and this PC.<br>
+  Steam and Heroic fixes you preview first and can undo. Gamescope, MangoHud and the rest of the tuning, in the same app.
 </p>
 
 <p align="center">
@@ -34,18 +34,28 @@
 
 ## Why ProtonShift?
 
-Linux gaming finally works. The configuration around it still doesn't.
+The game does not start. Or it starts and closes a second later. The
+launcher shows nothing useful, and the reason is in a log file or a setting
+you did not know to look at.
 
-You end up with launch options in Steam, Heroic JSON files for the same game
-in another launcher, `MangoHud.conf` hand-edited in `nano`, `gamescope` flags
-pasted from a Reddit comment, `scb.conf` for ScopeBuddy, `environment.d/*.conf`
-for system-wide tuning, and a `~/.steam/steam/steamapps/compatdata/<appid>`
-folder you're afraid to touch.
+ProtonShift is the app you open then. Press **Diagnose** on the game and you
+get one list, most serious first, built from the game's settings, its last
+log, this PC (Vulkan drivers, free disk space) and a pack of checked rules.
+Every finding shows the log line or setting it comes from.
 
-ProtonShift gathers all of that into one place: a native Linux desktop app -
-**Qt Quick (QML)** UI driven from **Python via PySide6**, no Electron, no
-bundled browser, no backend server to run or secure - that gives every one of
-those tools a sensible UI.
+For Steam and Heroic games, **Fix this** shows each setting it will change,
+before and after, saves a snapshot, and applies the change when you click.
+**Undo** puts it back. A Non-Steam shortcut gets the new launch options to
+copy instead, and a Lutris game gets instructions, because ProtonShift never
+writes to Lutris. Nothing is applied without a preview and a click.
+
+You do not have to open every game to find the broken ones: the library
+checks them in the background and marks the ones that need attention.
+
+The tuning tools are in the same app: Proton builds, gamescope, MangoHud,
+ScopeBuddy, environment variables and profiles. It is a native desktop app,
+**Qt Quick (QML)** driven from **Python via PySide6**, with no Electron, no
+bundled browser and no backend server to run or secure.
 
 ## Install
 
@@ -66,25 +76,40 @@ locally from the manifest; full variants and options are in
 
 ## Features
 
+Fixing comes first and tuning second, the same order as the app's own
+navigation: **Fix** (the Library, with Diagnose), **Tune** (Proton builds,
+Gamescope, Environment, MangoHud, ScopeBuddy) and **This PC** (Displays,
+Controllers, System).
+
 ### Diagnose
 
 One button per game that lists what is wrong with it, most serious first:
 "Stops the game from starting", "Probably the cause", "Worth trying", "For
 context" and "Checked and fine". It works for Steam games, Non-Steam
-shortcuts, Heroic games and Lutris games, and looks at the game's own
-settings as its launcher would use them (launch options, Proton or Wine
-build, install folder, prefix, wrappers), the game's last log (the Proton
-log for Steam, Heroic's launch log when "verbose logs" is on), this PC (a
-working Vulkan driver, a 32-bit Vulkan driver, free disk space) and a
-bundled pack of 26 rules, each linked to where its knowledge comes from.
-Every finding shows the log line or setting behind it. "Fix this" shows each
-setting the fix changes before and after, saves a snapshot, then applies the
-change; Undo puts it back, also after a restart. Fixes apply to Steam and
-Heroic games. For a Non-Steam shortcut Diagnose copies the new launch
-options instead of writing them, and for a Lutris game each finding says
-what to change in Lutris: ProtonShift never writes to Lutris, and Lutris
-keeps no log of a game's last run. Diagnose reads files and settings only
-and never starts the game. The rule format is in
+shortcuts, Heroic games and Lutris games, and looks at:
+
+- the game's own settings as its launcher would use them (launch options,
+  Proton or Wine build, install folder, prefix, wrappers)
+- the game's last log (the Proton log for Steam, Heroic's launch log when
+  "verbose logs" is on); with no Proton log, Diagnose offers to turn logging on
+- this PC (a working Vulkan driver, a 32-bit Vulkan driver, free disk space)
+- a bundled pack of 26 rules, each linked to where its knowledge comes from
+
+Every finding shows the log line or setting behind it, and a check that could
+not run says so instead of calling the game fine. Diagnose reads files and
+settings only and never starts the game.
+
+"Fix this" shows each setting the fix changes, before and after, saves a
+snapshot, then applies the change in one click. Undo puts it back, also after
+a restart, and asks before overwriting anything changed since. Diagnose warns
+when Steam or Heroic is open, because either can overwrite the change.
+
+Fixes apply to Steam and Heroic games. For a Non-Steam shortcut Diagnose gives
+you the new launch options to copy instead of writing them, and for a Lutris
+game each finding says what to change in Lutris: ProtonShift never writes to
+Lutris, and Lutris keeps no log of a game's last run. Your own fixes under
+`~/.config/protonshift/fixes/` still load, and show for Steam games under
+"Worth trying", marked "yours". The rule format is in
 [docs/fix-pack.md](docs/fix-pack.md).
 
 New rules can arrive without an app update. The first time Diagnose opens it
@@ -110,8 +135,9 @@ Pulls games from **Steam** (including Non-Steam shortcuts you added by hand),
 **Heroic** (Epic, GOG, Amazon and sideloaded games) and **Lutris** into one
 searchable list, with per-source counts and one-click launch, install-folder,
 and Wine-prefix access. The game pane starts with the game's status and
-Diagnose; the settings below it sit under "Tune this game". Native Linux games are marked as such, and Steam's own
-tools (Proton builds, runtimes) are kept out of the list.
+Diagnose; the settings below it sit under "Tune this game". Native Linux games
+are marked as such, and Steam's own tools (Proton builds, runtimes) are kept
+out of the list.
 
 ### Launch options, with quick presets
 
@@ -132,7 +158,9 @@ copy and open-file. Large logs are never loaded whole.
 
 Pick a Proton or Wine build from a dropdown - Steam's `compatibilitytools.d`
 and built-in tools, or Heroic's `tools/wine` and `tools/proton` - instead of
-hunting through config files.
+hunting through config files. Valve's builds are listed under the names Steam
+uses, including Proton 10, Proton 11 and Proton Hotfix, and a game still set
+to an old name gets a one-click fix in Diagnose.
 
 ### GE-Proton manager
 
@@ -154,7 +182,8 @@ day, and can be switched off under Settings, Privacy.
 ### Heroic per-game toggles
 
 Esync/Fsync, DXVK/VKD3D auto-install, MangoHud, GameMode, and NVIDIA Prime
-offload for Heroic games, saved straight to Heroic's per-game config.
+offload for Heroic games, saved straight to Heroic's per-game config. A
+switch the game leaves to Heroic shows Heroic's own default.
 
 ### Gamescope command builder
 
@@ -217,7 +246,9 @@ GPU detection, read when the app starts and on Refresh (NVIDIA via
 with the kernel driver and temperature), power-profile switching (`system76-power`, `power-profiles-daemon`), and
 per-monitor resolution/refresh-rate control over `xrandr`, `hyprctl`,
 `wlr-randr`, or `kscreen-doctor`, depending on your session. A mode change
-asks "keep it?" and goes back on its own after 15 seconds if you don't.
+asks "keep it?" and goes back on its own after 15 seconds if you don't. The
+"Game readiness" card checks for a working Vulkan driver and a 32-bit Vulkan
+driver, and says what to do when one fails.
 
 ### Controllers, with a live gamepad tester
 

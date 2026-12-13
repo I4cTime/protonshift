@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=ProtonShift
-GenericName=Linux Gaming Setup
-Comment=Configure Proton, gamescope, MangoHud and your Steam library
+GenericName=Game Troubleshooter
+Comment=Find out why your game won't start
 Exec=protonshift
 Icon=io.github.i4ctime.protonshift
 Terminal=false

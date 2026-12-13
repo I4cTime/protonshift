@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-13
+
 ### Added
 - **Diagnose** (Library). One list of what is wrong with a game, ranked as
   "Stops the game from starting", "Probably the cause", "Worth trying", "For
