@@ -61,7 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the pack's revision. The new Fixes card in Settings shows which pack is in
   use and its revision, the switch, "Check now", the result of the last
   check, and "Back to the built-in fixes", which deletes the downloaded
-  pack.
+  pack; the daily check then leaves that revision alone and takes only a
+  newer one, while "Check now" takes it again.
 - **Contributing a fix.** A "Report a fix" issue form, a guide in
   [docs/adding-a-fix.md](docs/adding-a-fix.md), and a check command,
   `python -m protonshift.core.fix_pack_check`. CI fails a change to the pack
