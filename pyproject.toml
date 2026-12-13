@@ -1,7 +1,7 @@
 [project]
 name = "protonshift"
 version = "1.4.0"
-description = "Native Qt Quick edition of ProtonShift - a Linux gaming setup tool"
+description = "Find out why a Linux game won't start, and tune how it runs"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "AGPL-3.0-or-later" }

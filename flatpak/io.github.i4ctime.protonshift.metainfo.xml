@@ -5,16 +5,19 @@
   <project_license>AGPL-3.0-or-later</project_license>
 
   <name>ProtonShift</name>
-  <summary>Configure Proton, gamescope, MangoHud and your Steam library</summary>
+  <summary>Find out why your game won't start</summary>
 
   <description>
     <p>
-      ProtonShift is a native Linux tool for setting up and tuning your games.
-      It discovers your Steam (and Heroic/Lutris) library and gives you a clean
-      UI for the things that usually mean editing config files by hand:
+      ProtonShift is the app to open when a game won't start and nothing says
+      why. It reads the game's settings, its last log and this PC, lists what
+      is wrong with the most serious first, and for Steam and Heroic games can
+      apply the fix after showing you what it changes. The tuning tools are in
+      the same app. With ProtonShift you can:
     </p>
     <ul>
-      <li>Diagnose a Steam, Heroic or Lutris game that won't start: one ranked list of findings from its settings, its last log, your PC and a bundled set of rules, with fixes for Steam and Heroic games you can preview and undo</li>
+      <li>Diagnose a Steam, Heroic or Lutris game that won't start: one ranked list of findings from its settings, its last log, your PC and a bundled set of rules</li>
+      <li>Apply a fix to a Steam or Heroic game after seeing each setting before and after, with a snapshot saved first and Undo to put it back; Lutris games get instructions instead</li>
       <li>See which games in your library need attention, checked in the background</li>
       <li>Read a game's Proton log, filtered to the lines that look like problems</li>
       <li>Install and remove GE-Proton builds, and pick the Proton build for each game</li>
