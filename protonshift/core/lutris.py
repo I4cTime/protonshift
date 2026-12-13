@@ -20,6 +20,7 @@ from pathlib import Path
 
 import vdf
 
+from .host import in_flatpak
 from .lutris_config import read_yaml_file
 
 FLATPAK_APP_ID = "net.lutris.Lutris"
@@ -27,7 +28,8 @@ FLATPAK_APP_ID = "net.lutris.Lutris"
 
 def _xdg(var: str, default: Path) -> Path:
     # GLib's rule: the variable counts only when it holds an absolute path.
-    value = os.environ.get(var, "")
+    # Inside our own sandbox the variable is ProtonShift's, not the user's Lutris's.
+    value = "" if in_flatpak() else os.environ.get(var, "")
     return Path(value) if os.path.isabs(value) else default
 
 

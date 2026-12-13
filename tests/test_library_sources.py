@@ -394,3 +394,16 @@ def test_host_display_path_leaves_other_paths_alone() -> None:
     assert host_display_path("/home/u/.steam/root/compatibilitytools.d/GE") == "/home/u/.steam/root/compatibilitytools.d/GE"
     assert host_display_path("/run/hostile/x") == "/run/hostile/x"
     assert host_display_path("/run/host") == "/"
+
+
+# --- Lutris folders inside ProtonShift's own Flatpak ---------------------------------
+
+
+def test_lutris_xdg_variables_count_only_outside_our_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Inside our Flatpak these point at ProtonShift's own ~/.var/app folders, not at the user's Lutris.
+    default = tmp_path / "default"
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "ours"))
+    monkeypatch.setattr(lutris, "in_flatpak", lambda: False)
+    assert lutris._xdg("XDG_DATA_HOME", default) == tmp_path / "ours"
+    monkeypatch.setattr(lutris, "in_flatpak", lambda: True)
+    assert lutris._xdg("XDG_DATA_HOME", default) == default
