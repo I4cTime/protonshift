@@ -248,3 +248,15 @@ def test_after_gather_a_scan_starts_no_process_and_parses_no_vdf(
     assert not any(h.headline == "Could not check" for h in results.values()), results
     # The Steam game whose launch options run a GameMode that is not installed cannot start.
     assert results["steam:100"].state == "attention"
+
+
+def test_gather_machine_reads_the_lutris_install_once(library: list[GameRef], monkeypatch: pytest.MonkeyPatch) -> None:
+    assert diagnose.gather_machine().lutris_flatpak is None
+    calls: list[int] = []
+    install = LutrisInstall(data_dir=Path("/x"), config_dir=Path("/x"), flatpak=True)
+    monkeypatch.setattr(lutris, "find_install", lambda: calls.append(1) or install)
+    machine = diagnose.gather_machine()
+    assert machine.lutris_flatpak is True and calls == [1]
+    diagnose.pc_checks(machine)
+    diagnose.pc_checks(machine)
+    assert calls == [1]

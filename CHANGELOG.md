@@ -104,6 +104,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   card showed a switch as off when the game had no setting of its own and
   Heroic's global default turned it on. It now shows Heroic's default.
 - Native Linux games from GOG in Heroic were labelled as Windows games.
+- A Wine build picked in ProtonShift's Heroic card was written without its
+  wineserver, so Heroic did not count it as installed and used another build.
+  It now writes what Heroic writes, and Diagnose says when a game's build is
+  stored without one and asks you to choose it again in Heroic.
 - Lutris game settings are found by the file Lutris records for the game;
   the old lookup could pick another game's file. Settings Lutris keeps in
   `~/.config/lutris` are found too.

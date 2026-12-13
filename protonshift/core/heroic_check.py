@@ -62,6 +62,11 @@ def exists_state(path: Path) -> bool | None:
         return None
 
 
+def covered(platform: str) -> bool:
+    """Whether Diagnose checks Heroic games on this platform (a browser app is not a program)."""
+    return platform != "browser"
+
+
 def _in_sandbox(path: str) -> bool:
     return any(path == p or path.startswith(p + "/") for p in _SANDBOX_PREFIXES)
 
@@ -103,6 +108,20 @@ def _check_wine(settings: HeroicLaunchSettings, flatpak: bool, path_state: PathS
             "Heroic runs as a Flatpak and this build sits inside its sandbox, "
             "where ProtonShift cannot look.",
             id="heroic-wine-unchecked",
+        )]
+    if wine.type == "wine" and wine.bin and not wine.wineserver and path_state(Path(wine.bin)) is True:
+        # Chosen without its wineserver (an older ProtonShift did this): not gone, so
+        # the fix that swaps in the default build would remove a build that is there.
+        whose = "The game's" if settings.own_wine else "Heroic's default"
+        where = "in the game's settings in Heroic" if settings.own_wine else "in Heroic's settings"
+        return [finding(
+            "warn", f"{whose} {kind} build is incomplete: {wine.name}",
+            "The build is installed, but the entry Heroic holds for it records no wineserver. Heroic only "
+            "counts a Wine build as installed when its wineserver is recorded and exists, so it treats this "
+            "one as not installed: it tries its default build instead, and does not start the game if "
+            "that is not usable either.",
+            f"Choose the build again {where}.",
+            id="heroic-wine-incomplete",
         )]
     valid = _wine_valid(wine, path_state)
     if valid is None:
@@ -249,8 +268,13 @@ def check_heroic(
     flatpak: bool,
     tool_exists: Callable[[str], bool],
     path_state: PathState = exists_state,
+    platform: str = "",
 ) -> list[dict[str, Any]]:
     """All findings for one Heroic game, most serious first.
+
+    ``platform`` is the library's word for the game's platform ("windows",
+    "linux", "mac", "browser" or ""); a browser app is not a program Heroic
+    starts, so it gets one "not covered" finding and no other check.
 
     ``settings`` is None when they could not be read; ``flatpak`` is True
     when the game's Heroic is the Flatpak (its programs and Wine builds then
@@ -258,27 +282,44 @@ def check_heroic(
     tells whether a command is on the host's PATH; ``path_state`` whether a
     path is there (see the module docstring).
     """
+    if not covered(platform):
+        return [finding(
+            "info", "Diagnose doesn't check this kind of Heroic game",
+            "This is a browser app: Heroic opens a web page for it, with no game files, "
+            "Wine build or wrappers to check. Look in Heroic itself for what is wrong.",
+            id="heroic-not-covered",
+        )]
+
     out: list[dict[str, Any]] = []
 
-    install_state = path_state(install_path) if install_path is not None else False
-    if install_state is True and path_state is exists_state:
-        install_state = install_path is not None and install_path.is_dir()  # a file is not the folder
-    if install_state is None:
+    if install_path is None:
+        # Heroic records no folder for some games (a browser app, a program
+        # added without one): that is not a folder that went missing.
         out.append(finding(
             "info", "Could not check the game's folder",
-            f"ProtonShift cannot see {install_path} from where it runs, so it cannot tell whether the "
-            "game's files are there.",
+            "Heroic does not record a folder for this game, so ProtonShift cannot tell "
+            "whether its files are there.",
             id="heroic-install-unchecked",
         ))
-    elif not install_state:
-        out.append(finding(
-            "error", "The install folder is missing",
-            str(install_path) if install_path else "Heroic lists the game, but its folder isn't on disk.",
-            "In Heroic, verify or repair the game, or reinstall it.",
-            id="heroic-install-missing",
-        ))
     else:
-        out.append(finding("ok", "Game files are present", str(install_path), id="heroic-install-ok"))
+        install_state = path_state(install_path)
+        if install_state is True and path_state is exists_state:
+            install_state = install_path.is_dir()  # a file is not the folder
+        if install_state is None:
+            out.append(finding(
+                "info", "Could not check the game's folder",
+                f"ProtonShift cannot see {install_path} from where it runs, so it cannot tell whether the "
+                "game's files are there.",
+                id="heroic-install-unchecked",
+            ))
+        elif not install_state:
+            out.append(finding(
+                "error", "The install folder is missing", str(install_path),
+                "In Heroic, verify or repair the game, or reinstall it.",
+                id="heroic-install-missing",
+            ))
+        else:
+            out.append(finding("ok", "Game files are present", str(install_path), id="heroic-install-ok"))
 
     if settings is None:
         out.append(finding(

@@ -499,10 +499,38 @@ def write_launch_state(
     return _write_config_file(app_id, patch, remove)
 
 
+def _derived_wine(name: str, bin_path: str, wine_type: str) -> HeroicWine:
+    """The build as Heroic's own scan stores it (``compatibility_layers.ts``).
+
+    A Wine build also records its ``wineserver`` (the file beside ``wine``,
+    when it exists), ``lib32`` (``../lib``) and ``lib`` (``../lib64``), each
+    only when present. Heroic's ``validWine`` needs the wineserver of a Wine
+    build. A Proton build records only name, program and type.
+    """
+    wine = HeroicWine(name, bin_path, wine_type)
+    if wine_type != "wine" or not bin_path:
+        return wine
+    folder = Path(bin_path).parent
+    try:
+        wineserver, lib32, lib = folder / "wineserver", folder.parent / "lib", folder.parent / "lib64"
+        return HeroicWine(
+            name, bin_path, wine_type,
+            wineserver=str(wineserver) if wineserver.exists() else "",
+            lib=str(lib) if lib.exists() else "",
+            lib32=str(lib32) if lib32.exists() else "",
+        )
+    except OSError:
+        return wine
+
+
 def set_heroic_wine_version(app_id: str, name: str, bin_path: str, wine_type: str) -> bool:
-    return _write_config_file(app_id, {
-        "wineVersion": {"name": name, "bin": bin_path, "type": wine_type},
-    })
+    """Make ``name`` the game's own Wine or Proton build; False when it cannot be written."""
+    try:
+        build = _validated_wine(_derived_wine(name, bin_path, wine_type))
+    except ValueError:
+        return False
+    current = _read_config_file(app_id) or {}
+    return _write_config_file(app_id, {"wineVersion": _wine_value(build, current.get("wineVersion"))})
 
 
 def set_heroic_toggles(

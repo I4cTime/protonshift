@@ -21,6 +21,7 @@ from protonshift.core import (
     compat_tool,
     diagnose,
     fix_pack,
+    health,
     heroic,
     host,
     lutris,
@@ -580,3 +581,120 @@ def test_gather_machine_knows_when_it_is_sandboxed(tmp_path: Path, monkeypatch: 
     machine = diagnose.gather_machine(run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", ""))
     assert machine.sandboxed and machine.host_root == steam.FLATPAK_HOST_ROOT
     assert machine.path_state(Path("/opt/nothing-here")) is None
+
+
+# --- a game whose folder Heroic or Steam does not know ------------------------------------------------
+
+
+def test_heroic_game_without_a_folder_is_never_attention(tmp_path: Path, heroic_root: Path) -> None:
+    heroic_game(heroic_root, {"wineVersion": proton_build(tmp_path), "verboseLogs": True})
+    report = collect_game(GameRef("heroic", APP, store="sideload"), heroic_machine(heroic_root))
+    found = {f.id: f for f in report.findings}
+    assert "heroic-install-missing" not in found
+    assert found["heroic-install-unchecked"].severity == "context"
+    assert health.assess(report).state != "attention"
+
+
+def test_heroic_browser_app_is_not_covered(tmp_path: Path, heroic_root: Path) -> None:
+    # A stale Wine config must not make a browser app look like a Windows game.
+    heroic_game(heroic_root, {"wineVersion": {"bin": str(tmp_path / "gone" / "wine"), "name": "W", "type": "wine"}})
+    ref = GameRef.from_row({"source": "heroic", "appId": APP, "store": "sideload", "platform": "browser",
+                            "installPath": "", "prefixKind": "wine"})
+    assert ref.platform == "browser"
+    report = collect_game(ref, heroic_machine(heroic_root))
+    assert [f.id for f in report.findings] == ["heroic-not-covered"]
+    assert not report.settings_readable and not report.can_apply and report.source == "heroic"
+    assert health.assess(report).state == "unknown"
+
+
+def test_a_row_carries_the_platform_of_a_heroic_game_only() -> None:
+    assert GameRef.from_row({"source": "heroic", "platform": "linux"}).platform == "linux"
+    assert GameRef.from_row({"source": "steam", "platform": "browser"}).platform == ""
+    assert GameRef.from_row({"source": "heroic"}).platform == ""
+
+
+def test_library_row_of_a_heroic_game_holds_its_platform() -> None:
+    from protonshift.controllers.games_controller import _heroic_to_dict
+
+    game = heroic.HeroicGame(app_id="x", name="X", store="sideload", install_path=None, prefix_path=None,
+                             platform="browser")
+    row = _heroic_to_dict(game)
+    assert row["platform"] == "browser" and isinstance(row["platform"], str)
+    assert GameRef.from_row(row).platform == "browser"
+
+
+def shortcut_ref(**over: Any) -> GameRef:
+    fields: dict[str, Any] = {"shortcut_options": "%command%"}
+    fields.update(over)
+    return GameRef("shortcut", "3000000000", **fields)
+
+
+def test_shortcut_without_a_start_in_folder_is_never_attention(monkeypatch: pytest.MonkeyPatch,
+                                                              tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    machine = Machine(launch_options={}, compat_tools={}, tool_exists=lambda _n: True)
+    report = collect_game(shortcut_ref(), machine)
+    found = {f.id: f for f in report.findings}
+    assert "install-missing" not in found and found["install-unchecked"].severity == "context"
+    assert health.assess(report).state != "attention"
+
+
+def test_shortcut_start_in_folder_goes_through_the_machines_path_state(monkeypatch: pytest.MonkeyPatch,
+                                                                        tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    folder = tmp_path / "start"
+    folder.mkdir()
+    machine = Machine(launch_options={}, compat_tools={}, tool_exists=lambda _n: True)
+    ok = collect_game(shortcut_ref(install_path=str(folder)), machine)
+    assert "install-missing" not in {f.id for f in ok.findings}
+
+    gone = collect_game(shortcut_ref(install_path=str(tmp_path / "gone")), machine)
+    missing = next(f for f in gone.findings if f.id == "install-missing")
+    assert missing.severity == "blocking" and "Start In" in missing.title
+    assert health.assess(gone).state == "attention"
+
+    # In ProtonShift's Flatpak a folder the sandbox cannot see is not a missing one.
+    blind = dataclasses.replace(machine, sandboxed=True)
+    unseen = collect_game(shortcut_ref(install_path="/mnt/elsewhere/Start"), blind)
+    assert "install-missing" not in {f.id for f in unseen.findings}
+    assert "install-unchecked" in {f.id for f in unseen.findings}
+
+
+# --- the PC checks to publish -------------------------------------------------------------------------
+
+
+VULKAN = (Check("vulkan", "problem", "No Vulkan", "no driver", "install one"),
+          Check("vulkan-32bit", "problem", "No 32-bit Vulkan", "none", "install"),
+          Check("other", "problem", "Something else", "d", "f"))
+
+
+def pc(**over: Any) -> list[Check]:
+    return diagnose.pc_checks(Machine(host_checks=VULKAN, **over))
+
+
+@pytest.mark.parametrize("over", [
+    {},  # no launcher found
+    {"steam_flavor": "native"},
+    {"steam_flavor": "flatpak", "heroic_root": Path("/h"), "heroic_flatpak": False},
+    {"steam_flavor": "flatpak", "lutris_flatpak": False},
+    {"heroic_root": Path("/h"), "heroic_flatpak": True, "lutris_flatpak": False},
+    {"steam_flavor": "unknown", "heroic_root": Path("/h"), "heroic_flatpak": False},
+])
+def test_pc_checks_are_published_as_read_with_a_native_launcher_or_none(over: dict[str, Any]) -> None:
+    assert pc(**over) == list(VULKAN)
+
+
+@pytest.mark.parametrize("over", [
+    {"steam_flavor": "flatpak"},
+    {"heroic_root": Path("/h"), "heroic_flatpak": True},
+    {"lutris_flatpak": True},
+    {"steam_flavor": "flatpak", "heroic_root": Path("/h"), "heroic_flatpak": True, "lutris_flatpak": True},
+])
+def test_pc_checks_are_unknown_when_every_launcher_is_a_flatpak(over: dict[str, Any]) -> None:
+    vulkan, vulkan32, other = pc(**over)
+    for check in (vulkan, vulkan32):
+        assert check.state == "unknown" and check.fix == ""
+        assert "Flatpaks" in check.detail and "graphics drivers" in check.detail
+        assert "not checked" in check.detail
+    assert (vulkan.id, vulkan32.id) == ("vulkan", "vulkan-32bit")
+    assert other == VULKAN[2]  # not about the host's drivers: never demoted

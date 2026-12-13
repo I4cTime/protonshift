@@ -71,11 +71,25 @@ def test_install_ok(install: Path) -> None:
     assert _run(_settings(), install)["heroic-install-ok"]["level"] == "ok"
 
 
-@pytest.mark.parametrize("missing", [None, Path("/nonexistent/game/folder")])
-def test_install_missing(missing: Path | None) -> None:
-    out = _run(_settings(), missing)
+def test_install_missing() -> None:
+    out = _run(_settings(), Path("/nonexistent/game/folder"))
     assert out["heroic-install-missing"]["level"] == "error"
     assert "heroic-install-ok" not in out
+
+
+def test_unknown_install_folder_is_could_not_check() -> None:
+    # A game Heroic records no folder for is not a game whose folder went missing.
+    out = _run(_settings(), None)
+    f = out["heroic-install-unchecked"]
+    assert f["level"] == "info" and f["title"] == "Could not check the game's folder"
+    assert "heroic-install-missing" not in out and "heroic-install-ok" not in out
+    assert not any(x["level"] == "error" for x in out.values())
+
+
+def test_browser_app_is_not_covered() -> None:
+    found = check_heroic(settings=_settings(), install_path=None, is_native=False, flatpak=False,
+                         tool_exists=lambda _n: False, platform="browser")
+    assert [(f["id"], f["level"]) for f in found] == [("heroic-not-covered", "info")]
 
 
 # --- settings unreadable --------------------------------------------------------------
@@ -101,6 +115,22 @@ def test_wine_build_without_wineserver_is_gone(install: Path, builds: dict, tmp_
     broken = replace(builds["wine"], wineserver=str(tmp_path / "w" / "bin" / "nope"))
     out = _run(_settings(wine=broken, own_wine=True), install)
     assert "heroic-wine-ok" not in out
+    assert out["heroic-wine-gone-no-default"]["level"] == "warn"
+
+
+def test_wine_build_without_wineserver_is_incomplete_not_gone(install: Path, builds: dict) -> None:
+    incomplete = replace(builds["wine"], wineserver="")
+    out = _run(_settings(wine=incomplete, own_wine=True, default_wine=builds["proton"]), install)
+    f = out["heroic-wine-incomplete"]
+    assert f["level"] == "warn" and "incomplete" in f["title"]
+    assert "choose the build again" in f["fix"].lower()
+    assert f["actions"] == ()  # the one-click fix would remove a build that is there
+    assert "heroic-wine-gone" not in out and "heroic-wine-ok" not in out
+
+
+def test_wine_build_without_wineserver_or_program_is_gone(install: Path, builds: dict, tmp_path: Path) -> None:
+    out = _run(_settings(wine=HeroicWine("Old", str(tmp_path / "x" / "wine"), "wine"), own_wine=True), install)
+    assert "heroic-wine-incomplete" not in out
     assert out["heroic-wine-gone-no-default"]["level"] == "warn"
 
 

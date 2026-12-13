@@ -191,7 +191,7 @@ class HealthController(QObject):
 
     def _scan_work(self, token: int, refs: list[diagnose.GameRef]) -> None:
         machine = diagnose.gather_machine()
-        checks = [check_row(c) for c in machine.host_checks]
+        checks = [check_row(c) for c in diagnose.pc_checks(machine)]
         batcher = Batcher(lambda batch: self._batchReady.emit(token, batch))
         health.scan(refs, machine=machine,
                     on_result=lambda key, h: batcher.add(key, health_row(h)),
@@ -202,10 +202,10 @@ class HealthController(QObject):
     def _rescan_work(self, key: str, token: int, ref: diagnose.GameRef) -> None:
         machine = diagnose.gather_machine()
         self._rescanResult.emit(key, token, health_row(health.check(ref, machine)),
-                                [check_row(c) for c in machine.host_checks])
+                                [check_row(c) for c in diagnose.pc_checks(machine)])
 
     def _pc_work(self, token: int) -> None:
-        self._pcResult.emit(token, [check_row(c) for c in diagnose.gather_machine().host_checks])
+        self._pcResult.emit(token, [check_row(c) for c in diagnose.pc_checks(diagnose.gather_machine())])
 
     # --- GUI-thread handlers --------------------------------------------------------
 

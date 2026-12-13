@@ -16,6 +16,7 @@ from protonshift.core.heroic_config import (
     HeroicWine,
     get_heroic_game_config,
     read_launch_settings,
+    set_heroic_wine_version,
     write_launch_state,
 )
 
@@ -317,4 +318,60 @@ def test_parts_unnamed_are_still_validated_before_writing(root: Path) -> None:
         write_launch_state(APP, env=[("1BAD", "x")], wrappers=[], launcher_args="", wine=None, parts=["wrappers"])
     with pytest.raises(ValueError):
         write_launch_state(APP, env=[], wrappers=[], launcher_args="", wine=None, parts=["environment"])
+    assert path.read_text(encoding="utf-8") == before
+
+
+# --- set_heroic_wine_version -------------------------------------------------------
+
+
+def _wine_tree(base: Path, *, wineserver: bool = True, lib: bool = True, lib64: bool = True) -> Path:
+    wine = base / "w" / "bin" / "wine"
+    wine.parent.mkdir(parents=True)
+    wine.write_text("", encoding="utf-8")
+    if wineserver:
+        (wine.parent / "wineserver").write_text("", encoding="utf-8")
+    if lib:
+        (base / "w" / "lib").mkdir()
+    if lib64:
+        (base / "w" / "lib64").mkdir()
+    return wine
+
+
+def test_choosing_a_wine_build_writes_what_heroic_writes(root: Path, tmp_path: Path) -> None:
+    wine = _wine_tree(tmp_path)
+    path = _game(root, {})
+    assert set_heroic_wine_version(APP, "W", str(wine), "wine")
+    assert _read(path)[APP]["wineVersion"] == {
+        "bin": str(wine), "name": "W", "type": "wine", "wineserver": str(wine.parent / "wineserver"),
+        "lib32": str(wine.parent.parent / "lib"), "lib": str(wine.parent.parent / "lib64"),
+    }
+    # and Heroic's own validity check, as ProtonShift reads it, passes
+    build = read_launch_settings(APP).wine
+    assert build is not None and build.wineserver
+
+
+def test_choosing_a_wine_build_skips_what_is_not_there(root: Path, tmp_path: Path) -> None:
+    wine = _wine_tree(tmp_path, wineserver=False, lib=False, lib64=False)
+    path = _game(root, {})
+    assert set_heroic_wine_version(APP, "W", str(wine), "wine")
+    assert _read(path)[APP]["wineVersion"] == {"bin": str(wine), "name": "W", "type": "wine"}
+
+
+def test_choosing_a_proton_build_writes_three_fields(root: Path, tmp_path: Path) -> None:
+    program = tmp_path / "ge" / "proton"
+    program.parent.mkdir()
+    program.write_text("", encoding="utf-8")
+    (program.parent / "wineserver").write_text("", encoding="utf-8")  # Heroic never records one for Proton
+    path = _game(root, {})
+    assert set_heroic_wine_version(APP, "GE", str(program), "proton")
+    assert _read(path)[APP]["wineVersion"] == {"bin": str(program), "name": "GE", "type": "proton"}
+
+
+@pytest.mark.parametrize(("name", "bin_path", "kind"), [
+    ("W\nx", "/w/bin/wine", "wine"), ("W", "", "wine"), ("W", "/w/bin/wine", "bogus"),
+])
+def test_choosing_an_invalid_build_writes_nothing(root: Path, name: str, bin_path: str, kind: str) -> None:
+    path = _game(root, {"wineVersion": PROTON})
+    before = path.read_text(encoding="utf-8")
+    assert set_heroic_wine_version(APP, name, bin_path, kind) is False
     assert path.read_text(encoding="utf-8") == before

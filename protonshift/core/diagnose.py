@@ -766,6 +766,7 @@ class Machine:
     heroic_running: bool | None = None
     heroic_root: Path | None = None
     heroic_flatpak: bool = False
+    lutris_flatpak: bool | None = None  # None = no Lutris found
     lutris_proton_dirs: tuple[Path, ...] | None = None  # None = Steam's library list unreadable
     # slug -> game; None = read Lutris's list the first time a Lutris game is checked.
     lutris_games: Mapping[str, LutrisGame] | None = field(default=None, compare=False, repr=False)
@@ -807,6 +808,7 @@ def gather_machine(*, run: Callable[..., Any] | None = None) -> Machine:
 
     heroic_root = _quiet(heroic.resolve_heroic_root, None)
     proton_dirs = _quiet(lutris.proton_search_dirs, None)
+    lutris_install = _quiet(lutris.find_install, None)
     return Machine(
         steam_root=root,
         localconfig=localconfig,
@@ -825,10 +827,35 @@ def gather_machine(*, run: Callable[..., Any] | None = None) -> Machine:
         heroic_running=_quiet(lambda: heroic_log.heroic_running(run), None),
         heroic_root=heroic_root,
         heroic_flatpak=bool(heroic_root and _quiet(lambda: heroic.is_flatpak_root(heroic_root), False)),
+        lutris_flatpak=lutris_install.flatpak if lutris_install is not None else None,
         lutris_proton_dirs=tuple(proton_dirs) if proton_dirs is not None else None,
         tool_exists=lookup,
         sandboxed=sandboxed,
     )
+
+
+def pc_checks(machine: Machine) -> list[Check]:
+    """The checks to publish about this PC (the library's "This PC" line, the System page).
+
+    They are the host's driver checks, unless every launcher found here is a
+    Flatpak: those bring their own graphics drivers, so the host's say nothing
+    about the games and come back as unknown. With a native launcher, or none
+    found, they are as :func:`gather_machine` read them. A check that is not
+    about the host's graphics drivers is never changed.
+    """
+    flatpaks: list[bool] = []
+    if machine.steam_flavor in ("flatpak", "native"):
+        flatpaks.append(machine.steam_flavor == "flatpak")
+    if machine.heroic_root is not None:
+        flatpaks.append(machine.heroic_flatpak)
+    if machine.lutris_flatpak is not None:
+        flatpaks.append(machine.lutris_flatpak)
+    if not flatpaks or not all(flatpaks):
+        return list(machine.host_checks)
+    detail = ("The launchers on this PC run as Flatpaks, which bring their own graphics drivers, "
+              "so the drivers installed on this computer were not checked.")
+    return [system_checks.demote_host_check(c, detail) if c.id in system_checks.MACHINE_CHECK_IDS else c
+            for c in machine.host_checks]
 
 
 def _machine_rows(machine: Machine, flatpak: bool, launcher: str) -> list[Check]:
@@ -904,6 +931,8 @@ class GameRef:
     ("" when unknown). ``shortcut_options`` holds a Non-Steam shortcut's launch
     options (Steam keeps them in the shortcut). ``store`` is a Heroic game's
     store (``epic``, ``gog``, ``amazon``, ``sideload``), which names its log.
+    ``platform`` is a Heroic game's platform as the library names it
+    (``windows``, ``linux``, ``mac``, ``browser``), "" when unknown.
     ``lutris`` is the Lutris game when the caller has it; otherwise it is
     found again by its slug (``app_id``) among the games the machine read.
     """
@@ -916,6 +945,7 @@ class GameRef:
     shortcut_options: str | None = None
     protondb_tier: str = ""
     store: str = ""
+    platform: str = ""
     lutris: LutrisGame | None = field(default=None, compare=False, hash=False, repr=False)
 
     @classmethod
@@ -931,6 +961,7 @@ class GameRef:
             shortcut_options=str(row.get("launchOptions") or "") if source == "shortcut" else None,
             protondb_tier=protondb_tier,
             store=str(row.get("store") or "") if source == "heroic" else "",
+            platform=str(row.get("platform") or "") if source == "heroic" else "",
         )
 
 
@@ -997,6 +1028,8 @@ def _collect_steam(ref: GameRef, machine: Machine) -> Report:
         installed_app_ids=list(machine.runtimes),
         tool_exists=machine.tool_exists,
         protondb_tier=ref.protondb_tier,
+        shortcut=ref.source == "shortcut",
+        path_state=machine.path_state,
     ), [])
 
     log_file = None if native else proton_log.log_path(app_id)
@@ -1055,8 +1088,24 @@ def _collect_heroic(ref: GameRef, machine: Machine) -> Report:
     settings = _quiet(lambda: heroic_config.read_launch_settings(app_id), None)
     rows = _quiet(lambda: heroic_check.check_heroic(
         settings=settings, install_path=install, is_native=native, flatpak=machine.heroic_flatpak,
-        tool_exists=machine.tool_exists, path_state=machine.path_state,
+        tool_exists=machine.tool_exists, path_state=machine.path_state, platform=ref.platform,
     ), [])
+
+    if not heroic_check.covered(ref.platform):
+        # Only what check_heroic says about it: Diagnose does not look further.
+        facts = Facts(
+            app_id=app_id, steam_app=False, native=False, launch_options="", launch_options_readable=False,
+            compat_tool="", proton_family="", proton_major=None, gpu_vendors=machine.gpu_vendors,
+            session=machine.session, log_lines=None, log_modified="", launcher="heroic",
+            log_enabled=False,  # no log rows: a browser app has no launch log to wait for
+        )
+        findings = diagnose(facts, rules=[], launch_findings=rows, checks=[])
+        return Report(
+            app_id=app_id, findings=findings, summary=summarize(findings), state=None, can_apply=False,
+            steam_running=machine.steam_running, log_path="", paths=(None, None), native=False,
+            source="heroic", settings_readable=False, settings_reason="Diagnose does not cover browser apps",
+            launcher_running=machine.heroic_running,
+        )
 
     wine = settings.wine if settings is not None else None
     runner = "" if native or wine is None else {"proton": "proton", "wine": "wine"}.get(wine.type, "")

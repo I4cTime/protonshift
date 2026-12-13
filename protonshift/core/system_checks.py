@@ -499,6 +499,15 @@ def machine_checks(*, flavor: str, run: Runner = host_run, launcher: str = "Stea
     return [check_vulkan(run, flavor=flavor), check_vulkan_32bit(flavor)]
 
 
+def demote_host_check(check: Check, detail: str) -> Check:
+    """A check about this computer's graphics drivers as ``unknown`` with ``detail``; any other check unchanged."""
+    if check.id == "vulkan":
+        return Check(check.id, UNKNOWN, _VULKAN_UNKNOWN, detail, "")
+    if check.id == "vulkan-32bit":
+        return Check(check.id, UNKNOWN, "Couldn't check for a 32-bit Vulkan driver", detail, "")
+    return check
+
+
 def game_checks(*, install_path: Path | None, prefix_path: Path | None) -> list[Check]:
     """The checks about one game's own folders: free space where it and its prefix live."""
     checks = [check_disk(install_path, "library")]
