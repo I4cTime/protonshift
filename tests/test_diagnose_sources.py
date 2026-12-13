@@ -42,7 +42,7 @@ def rule(rule_id: str, match: dict[str, Any], severity: str = "blocking", action
          ) -> fix_pack.Rule:
     return parse_rule({
         "id": rule_id, "title": f"Title of {rule_id}", "cause": "Because of a test.", "severity": severity,
-        "match": match, "actions": actions or [], "source": "https://example.org/issue/1",
+        "match": match, "actions": actions or [], "source": "https://github.com/example/example/issues/1",
         "verified": "2026-11-16",
     })
 
@@ -698,3 +698,65 @@ def test_pc_checks_are_unknown_when_every_launcher_is_a_flatpak(over: dict[str, 
         assert "not checked" in check.detail
     assert (vulkan.id, vulkan32.id) == ("vulkan", "vulkan-32bit")
     assert other == VULKAN[2]  # not about the host's drivers: never demoted
+
+
+# --- the pack in use ----------------------------------------------------------------------------------
+
+
+def _downloaded_pack(home: Path, revision: str = "2030.01.1") -> None:
+    store = home / ".config" / "protonshift" / "fix-pack"
+    store.mkdir(parents=True)
+    only_here = {
+        "id": "only-in-the-download", "title": "Found only in the download", "cause": "Because of a test.",
+        "severity": "advice", "match": {"app_ids": ["100"]}, "actions": [],
+        "source": "https://github.com/example/example/issues/1", "verified": "2026-11-16",
+    }
+    (store / "pack.json").write_text(json.dumps({
+        "format": fix_pack.PACK_FORMAT, "version": fix_pack.PACK_VERSION, "revision": revision,
+        "rules": [only_here],
+    }), encoding="utf-8")
+
+
+def _quiet_run(*_a: Any, **_k: Any) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess([], 1, "", "")
+
+
+def test_the_machine_and_the_report_carry_the_bundled_pack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    machine = diagnose.gather_machine(run=_quiet_run)
+    bundled = fix_pack.load_bundled_pack()
+    assert (machine.pack_revision, machine.pack_origin) == (bundled.revision, "bundled")
+    assert len(machine.rules) == len(bundled.rules)
+    report = collect_game(GameRef("steam", "100", install_path=str(tmp_path)), machine)
+    assert (report.pack_revision, report.pack_origin) == (bundled.revision, "bundled")
+
+
+def test_a_downloaded_pack_supplies_the_rules_and_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PROTON_LOG_DIR", str(tmp_path))
+    _downloaded_pack(tmp_path)
+    machine = diagnose.gather_machine(run=_quiet_run)
+    assert (machine.pack_revision, machine.pack_origin) == ("2030.01.1", "downloaded")
+    assert [r.id for r in machine.rules] == ["only-in-the-download"]
+    machine = dataclasses.replace(machine, launch_options={}, compat_tools={}, localconfig=tmp_path / "lc",
+                                  config_vdf=tmp_path / "c", tool_exists=lambda _n: True)
+    report = collect_game(GameRef("steam", "100", install_path=str(tmp_path)), machine)
+    assert "only-in-the-download" in {f.id for f in report.findings}
+    assert (report.pack_revision, report.pack_origin) == ("2030.01.1", "downloaded")
+
+
+def test_the_pack_is_named_on_every_path(tmp_path: Path, heroic_root: Path) -> None:
+    machine = Machine(pack_revision="2030.01.1", pack_origin="downloaded", heroic_root=heroic_root,
+                      tool_exists=lambda _n: True)
+    refs = [
+        GameRef("itch", "1"),
+        GameRef("steam", "100", install_path=str(tmp_path)),
+        GameRef("heroic", "Fancy", store="epic", install_path=str(tmp_path)),
+        GameRef("lutris", "nothing-here"),
+    ]
+    for ref in refs:
+        report = collect_game(ref, machine)
+        assert (report.pack_revision, report.pack_origin) == ("2030.01.1", "downloaded"), ref.source
+    # Lutris with a game, and a covered runner
+    lutris_report = collect_game(GameRef("lutris", "x", native=True), machine)
+    assert lutris_report.pack_origin == "downloaded"
