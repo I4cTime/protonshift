@@ -58,3 +58,21 @@ jobs:
 
       - name: Test
         run: pytest
+
+      # The fix pack must load with no rejected rule, and a pull request that
+      # changes it must raise its revision above the base branch's copy.
+      - name: Check the fix pack
+        shell: bash
+        run: python -m protonshift.core.fix_pack_check protonshift/core/data/fix_pack.json
+
+      - name: Check the fix pack revision against the base branch
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          git show "FETCH_HEAD:protonshift/core/data/fix_pack.json" > "$RUNNER_TEMP/base_fix_pack.json"
+          python -m protonshift.core.fix_pack_check protonshift/core/data/fix_pack.json \
+            --newer-than "$RUNNER_TEMP/base_fix_pack.json"

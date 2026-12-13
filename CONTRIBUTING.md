@@ -77,6 +77,16 @@ PySide6/QML threading pattern, and the release process.
   `controllers/theme_controller.py`'s `_THEMES` with identical token keys -
   `tests/test_theme_parity.py` checks both.
 
+## Fix pack changes
+
+A change to `protonshift/core/data/fix_pack.json` (the rules behind Diagnose)
+needs a higher `revision`, the rule's sample in
+`tests/test_fix_pack_rules.py`, and a passing
+`python -m protonshift.core.fix_pack_check protonshift/core/data/fix_pack.json`.
+[docs/adding-a-fix.md](docs/adding-a-fix.md) walks through it, and
+[docs/fix-pack.md](docs/fix-pack.md) is the format reference. Not ready to
+write a rule? Open a "Report a fix" issue.
+
 ## Security issues
 
 Do **not** open a public issue for vulnerabilities - follow

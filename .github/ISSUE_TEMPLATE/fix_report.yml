@@ -1,0 +1,101 @@
+name: Report a fix
+description: You found what makes a game start or run better on Linux, and want it in ProtonShift's Diagnose
+labels: ["fix-pack"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing a fix. Diagnose gets its rules from a small public file, the fix pack, and a report here is how a rule starts.
+
+        **A report does not need to be a finished rule.** Tell us what was wrong and what fixed it, and a maintainer can turn it into a rule. If you want to write the rule yourself, see [Adding a fix](https://github.com/I4cTime/protonshift/blob/main/docs/adding-a-fix.md).
+
+        This form is for a fix for a game or a setup problem. For a bug in ProtonShift itself, use the bug report form. If this is a security vulnerability, do NOT open an issue; use our [security reporting process](https://github.com/I4cTime/protonshift/security/policy).
+
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      description: The name of the game, and its Steam App ID (the number in its store page address) or the store it is from.
+      placeholder: "Elden Ring, 1245620 / Some Game, GOG"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: launcher
+    attributes:
+      label: Launcher
+      options:
+        - Steam
+        - Heroic
+        - Lutris
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: proton
+    attributes:
+      label: Proton or Wine build
+      description: The build the game runs with, as the launcher names it.
+      placeholder: "Proton 10.0-4 / GE-Proton10-20 / Wine-GE 8-26"
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver version
+      placeholder: "AMD RX 7900 XTX, Mesa 25.2.1 / NVIDIA RTX 4070, 580.95"
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: The log line or lines that show the problem
+      description: |
+        Paste the line or lines that appear when the problem happens. Remove your user name and your home path from them first (for example, replace `/home/yourname` with `/home/user`).
+
+        Where to find the log:
+        - Steam: the Proton log `steam-<appid>.log` in your home folder. Steam writes it when `PROTON_LOG=1` is set in the game's launch options, which ProtonShift's "Proton log" switch does for you.
+        - Heroic: the game's log, from the game page.
+
+        If the game fails with no log line at all, say so here.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: fix
+    attributes:
+      label: What fixed it
+      description: The exact change, for example the environment variable and its value, the launch option, the Proton build, or the package you installed.
+      placeholder: "Setting PROTON_USE_WINED3D=1 in the launch options made the game start."
+    validations:
+      required: true
+
+  - type: textarea
+    id: source
+    attributes:
+      label: Where this is confirmed
+      description: A link to an upstream issue, a source line or documentation that shows the problem and the fix. Optional, but a rule needs one, so it helps a lot.
+      placeholder: "https://github.com/ValveSoftware/Proton/issues/..."
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: ProtonShift version
+      description: "Check the app's About dialog."
+      placeholder: "1.4.0 (or a commit hash)"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Personal information
+      options:
+        - label: This report holds no personal information (no user name, home path, account name or key).
+          required: true
