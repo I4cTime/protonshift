@@ -35,6 +35,7 @@ from . import (
     compat_tool,
     fix_apply,
     fix_pack,
+    fix_pack_updates,
     gpu,
     heroic,
     heroic_check,
@@ -689,6 +690,8 @@ class Report:
     settings_reason: str = ""
     log_modified_at: float | None = None  # the log's modification time (epoch seconds) when there is a log
     launcher_running: bool | None = None  # Steam, or Heroic; None when unknown (always for Lutris)
+    pack_revision: str = ""  # the fix pack the rules came from, and whether it is the bundled one
+    pack_origin: str = "bundled"  # "bundled" | "downloaded"
 
 
 def _quiet(read: Callable[[], T], fallback: T) -> T:
@@ -759,7 +762,9 @@ class Machine:
     runtimes: tuple[str, ...] = ()
     gpu_vendors: frozenset[str] = frozenset()
     session: str = ""
-    rules: tuple[Rule, ...] = ()  # the bundled pack
+    rules: tuple[Rule, ...] = ()  # the pack in use: the bundled one, or a newer download
+    pack_revision: str = ""
+    pack_origin: str = "bundled"  # "bundled" | "downloaded"
     steam_flavor: str = "unknown"
     host_checks: tuple[Check, ...] = ()  # Vulkan and 32-bit Vulkan with this computer's drivers
     steam_running: bool | None = None
@@ -789,6 +794,10 @@ class Machine:
         return games.get(slug)
 
 
+def _bundled_fallback() -> fix_pack_updates.ActivePack:
+    return fix_pack_updates.ActivePack(fix_pack.Pack("", [], []), "bundled")
+
+
 def gather_machine(*, run: Callable[..., Any] | None = None) -> Machine:
     """Read everything that does not depend on the game. Never raises; a failed read is an unknown."""
     run = run or host.host_run
@@ -806,6 +815,7 @@ def gather_machine(*, run: Callable[..., Any] | None = None) -> Machine:
         for name in _COMMON_TOOLS:
             lookup(name)
 
+    active = _quiet(fix_pack_updates.active_pack, None) or _bundled_fallback()
     heroic_root = _quiet(heroic.resolve_heroic_root, None)
     proton_dirs = _quiet(lutris.proton_search_dirs, None)
     lutris_install = _quiet(lutris.find_install, None)
@@ -820,7 +830,9 @@ def gather_machine(*, run: Callable[..., Any] | None = None) -> Machine:
         runtimes=tuple(_quiet(lambda: _installed_runtimes(root), [])),
         gpu_vendors=_quiet(lambda: gpu_vendors(gpu.get_gpu_info()), frozenset()),
         session=_quiet(session_type, ""),
-        rules=tuple(_quiet(lambda: fix_pack.load_bundled_pack().rules, [])),
+        rules=tuple(active.pack.rules),
+        pack_revision=active.pack.revision,
+        pack_origin=active.origin,
         steam_flavor=_quiet(lambda: system_checks.steam_flavor(root), "unknown"),
         host_checks=tuple(_quiet(lambda: system_checks.machine_checks(flavor="native", run=run), [])),
         steam_running=_quiet(lambda: system_checks.steam_running(run), None),
@@ -1069,6 +1081,7 @@ def _collect_steam(ref: GameRef, machine: Machine) -> Report:
         state=state,
         can_apply=steam_app and state is not None,
         steam_running=machine.steam_running,
+        pack_revision=machine.pack_revision, pack_origin=machine.pack_origin,
         log_path=str(log_file) if log_file else "",
         paths=(machine.localconfig, machine.config_vdf),
         native=native,
@@ -1103,6 +1116,7 @@ def _collect_heroic(ref: GameRef, machine: Machine) -> Report:
         return Report(
             app_id=app_id, findings=findings, summary=summarize(findings), state=None, can_apply=False,
             steam_running=machine.steam_running, log_path="", paths=(None, None), native=False,
+            pack_revision=machine.pack_revision, pack_origin=machine.pack_origin,
             source="heroic", settings_readable=False, settings_reason="Diagnose does not cover browser apps",
             launcher_running=machine.heroic_running,
         )
@@ -1157,6 +1171,7 @@ def _collect_heroic(ref: GameRef, machine: Machine) -> Report:
         state=state,
         can_apply=state is not None and snapshots.heroic_id_ok(app_id),
         steam_running=machine.steam_running,
+        pack_revision=machine.pack_revision, pack_origin=machine.pack_origin,
         log_path=str(log_file) if log_file is not None else "",
         paths=(None, None),
         native=native,
@@ -1172,6 +1187,7 @@ def _lutris_unknown(ref: GameRef, machine: Machine, reason: str, findings: list[
     return Report(
         app_id=ref.app_id, findings=findings, summary=summarize(findings), state=None, can_apply=False,
         steam_running=machine.steam_running, log_path="", paths=(None, None), native=ref.native,
+        pack_revision=machine.pack_revision, pack_origin=machine.pack_origin,
         source="lutris", settings_readable=False, settings_reason=reason,
     )
 
@@ -1215,6 +1231,7 @@ def _collect_lutris(ref: GameRef, machine: Machine) -> Report:
         state=None,
         can_apply=False,  # ProtonShift never writes a Lutris game's settings
         steam_running=machine.steam_running,
+        pack_revision=machine.pack_revision, pack_origin=machine.pack_origin,
         log_path="",
         paths=(None, None),
         native=game.is_native,
@@ -1245,6 +1262,7 @@ def collect_game(ref: GameRef, machine: Machine | None = None) -> Report:
     return Report(
         app_id=ref.app_id, findings=[finding], summary=summarize([finding]), state=None, can_apply=False,
         steam_running=machine.steam_running, log_path="", paths=(None, None), source=ref.source,
+        pack_revision=machine.pack_revision, pack_origin=machine.pack_origin,
         settings_readable=False, settings_reason=f"Diagnose does not cover {ref.source or 'these'} games",
     )
 
