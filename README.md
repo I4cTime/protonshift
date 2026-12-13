@@ -230,6 +230,14 @@ success/error chimes for saves and installs), and Settings → About shows the
 version, a manual update check, and where the app keeps its files.
 See [ARCHITECTURE.md](ARCHITECTURE.md) for how the design-system tokens work.
 
+## Know a fix?
+
+If you found what makes a game start or run on Linux, Diagnose can learn it.
+[Report a fix](https://github.com/I4cTime/protonshift/issues/new?template=fix_report.yml)
+with the log line and what fixed it; it does not need to be a finished rule.
+To write the rule yourself, [docs/adding-a-fix.md](docs/adding-a-fix.md) walks
+through it.
+
 ## Development
 
 ```bash
