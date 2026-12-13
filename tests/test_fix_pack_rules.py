@@ -12,7 +12,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -413,7 +413,7 @@ def test_keys_are_in_contract_order() -> None:
         for action in item["actions"]:
             assert next(iter(action)) == "type", item["id"]
         checked = date.fromisoformat(item["verified"])
-        assert date(2026, 11, 16) <= checked <= date.today(), item["id"]
+        assert date(2026, 11, 16) <= checked <= date.today() + timedelta(days=1), item["id"]  # CI runs on UTC
 
 
 # --------------------------------------------------------------------------- #
