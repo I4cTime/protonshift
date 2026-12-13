@@ -12,6 +12,8 @@ from protonshift.controllers.diagnose_controller import (
     checked_line,
     finding_rows,
     launcher_name,
+    pack_info,
+    pack_tag,
     preview_rows,
     summary_line,
 )
@@ -29,16 +31,18 @@ from protonshift.core.snapshots import GameState, HeroicState
 from protonshift.core.system_checks import Check
 
 
-def _finding(fid: str = "x", severity: str = "blocking", *, actions=()) -> diagnose.Finding:
-    return diagnose.Finding(fid, severity, "Title", "cause", "", "fix", "", "check", tuple(actions))
+def _finding(fid: str = "x", severity: str = "blocking", *, actions=(), origin: str = "check") -> diagnose.Finding:
+    return diagnose.Finding(fid, severity, "Title", "cause", "", "fix", "", origin, tuple(actions))
 
 
 def _report(source: str, findings=(), *, native: bool = False, readable: bool = True,
-            summary: str = "No problems found.") -> diagnose.Report:
+            summary: str = "No problems found.", pack_revision: str = "2026.11.5",
+            pack_origin: str = "bundled") -> diagnose.Report:
     return diagnose.Report(
         app_id="1", findings=list(findings), summary=summary, state=None, can_apply=False,
         steam_running=None, log_path="", paths=(None, None), native=native, source=source,
         settings_readable=readable, settings_reason="" if readable else "Could not read it",
+        pack_revision=pack_revision, pack_origin=pack_origin,
     )
 
 
@@ -145,3 +149,32 @@ def test_preview_rows_for_both_backends():
                               HeroicState((), (), "", None), (), "")
     rows = preview_rows(heroic)
     assert rows == [{"label": "Wrappers", "before": "gamemoderun", "after": "", "changed": True, "line": False}]
+
+
+# --- which pack a finding came from ---------------------------------------------------------
+
+def test_pack_info_carries_the_reports_revision_and_origin():
+    assert pack_info(_report("steam")) == {"packRevision": "2026.11.5", "packOrigin": "bundled"}
+    assert pack_info(_report("heroic", pack_revision="2026.12.1", pack_origin="downloaded")) == \
+        {"packRevision": "2026.12.1", "packOrigin": "downloaded"}
+    assert pack_info(None) == {"packRevision": "", "packOrigin": "bundled"}
+    assert pack_info(_report("steam", pack_origin="odd"))["packOrigin"] == "bundled"
+
+
+def test_only_rule_findings_from_a_downloaded_pack_are_tagged():
+    for origin in ("log", "pack"):
+        assert pack_tag(origin, "downloaded", "2026.12.1") == "Downloaded fixes 2026.12.1"
+        assert pack_tag(origin, "bundled", "2026.11.5") == ""
+    for origin in ("check", "system", "user"):
+        assert pack_tag(origin, "downloaded", "2026.12.1") == ""
+
+
+def test_finding_rows_carry_the_pack_tag():
+    findings = [_finding("a", origin="log"), _finding("b", origin="pack"), _finding("c", origin="check"),
+                _finding("d", origin="system"), _finding("e", origin="user")]
+    downloaded = finding_rows(_report("steam", findings, pack_revision="2026.12.1", pack_origin="downloaded"))
+    assert [r["packTag"] for r in downloaded] == ["Downloaded fixes 2026.12.1"] * 2 + [""] * 3
+    bundled = finding_rows(_report("steam", findings))
+    assert [r["packTag"] for r in bundled] == [""] * 5
+    lutris = finding_rows(_report("lutris", findings, pack_revision="2026.12.1", pack_origin="downloaded"))
+    assert lutris[0]["packTag"] == "Downloaded fixes 2026.12.1" and lutris[0]["canApply"] is False

@@ -1,0 +1,194 @@
+name: Publish fix pack
+
+# Copies protonshift/core/data/fix_pack.json to the orphan branch `fix-pack`
+# as v<version>/fix_pack.json, where installed apps download it. See
+# docs/fix-pack.md ("Distribution"). The branch is written only by this
+# workflow; it never rewrites history and leaves other versions' folders alone.
+#
+# Two jobs. `test` installs the dev dependencies and runs the pack tests with a
+# read-only token and no stored credentials. `publish` holds the write token,
+# installs nothing and trusts nothing from `test` (that job ran third-party
+# code): it checks out the commit again and recomputes everything itself with
+# the standard library only.
+#
+# This file is in `paths` on purpose: the merge that adds or changes the
+# workflow publishes the pack too, so the published address does not answer
+# 404 until someone starts a run by hand. A run that finds the published file
+# identical stops without publishing.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - protonshift/core/data/fix_pack.json
+      - .github/workflows/publish-fix-pack.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Publishes queue up one after another; a running publish is never cancelled.
+concurrency:
+  group: publish-fix-pack
+  cancel-in-progress: false
+
+env:
+  PACK: protonshift/core/data/fix_pack.json
+  QT_QPA_PLATFORM: offscreen
+
+jobs:
+  test:
+    name: Test the fix pack
+    # A fork never runs this; a manual run only from main.
+    if: github.repository == 'I4cTime/protonshift' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Test the pack and its rules
+        run: pytest tests/test_fix_pack.py tests/test_fix_pack_rules.py tests/test_fix_pack_check.py tests/test_fix_pack_updates.py
+
+  publish:
+    name: Publish fix pack
+    needs: test
+    # A fork never publishes; a manual run only from main.
+    if: github.repository == 'I4cTime/protonshift' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Nothing from the test job is used: it ran third-party packages. This job
+      # installs nothing (no pip, no cache) and runs only the standard library.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Read the schema version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python -S -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$PACK")"
+          # The version becomes a folder name: a plain positive integer only.
+          if ! [[ "$version" =~ ^[1-9][0-9]{0,5}$ ]]; then
+            echo "::error::The version field is not a plain positive integer: $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the published file
+        id: published
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          exists=false
+          if git ls-remote --exit-code --heads origin fix-pack > /dev/null; then
+            git fetch --no-tags --depth=1 origin "+refs/heads/fix-pack:refs/remotes/origin/fix-pack"
+            if git cat-file -e "refs/remotes/origin/fix-pack:v${VERSION}/fix_pack.json" 2> /dev/null; then
+              git show "refs/remotes/origin/fix-pack:v${VERSION}/fix_pack.json" > "$RUNNER_TEMP/published_fix_pack.json"
+              exists=true
+            fi
+          fi
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+
+      - name: Check the pack
+        id: check
+        shell: bash
+        env:
+          PUBLISHED_EXISTS: ${{ steps.published.outputs.exists }}
+        run: |
+          set -euo pipefail
+          args=("$PACK")
+          if [ "$PUBLISHED_EXISTS" = "true" ]; then
+            args+=(--newer-than "$RUNNER_TEMP/published_fix_pack.json")
+          fi
+          line="$(python -S -m protonshift.core.fix_pack_check "${args[@]}")"
+          echo "$line"
+          # The command prints: revision <revision>, <n> rules
+          if ! [[ "$line" =~ ^revision\ ([0-9]{4}\.[0-9]{1,2}\.[0-9]+),\ ([0-9]+)\ rules$ ]]; then
+            echo "::error::Unexpected output from the check command: $line"
+            exit 1
+          fi
+          echo "revision=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          echo "rules=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+
+      - name: Stop when nothing changed
+        id: changed
+        shell: bash
+        env:
+          PUBLISHED_EXISTS: ${{ steps.published.outputs.exists }}
+        run: |
+          set -euo pipefail
+          changed=true
+          if [ "$PUBLISHED_EXISTS" = "true" ] && cmp -s "$PACK" "$RUNNER_TEMP/published_fix_pack.json"; then
+            changed=false
+            echo "::notice::The published file is already identical. Nothing to publish."
+            echo "Nothing to publish: the published file is already identical." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to the fix-pack branch
+        if: steps.changed.outputs.changed == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REVISION: ${{ steps.check.outputs.revision }}
+          RULES: ${{ steps.check.outputs.rules }}
+          PUBLISHED_EXISTS: ${{ steps.published.outputs.exists }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fix-pack-branch"
+          rm -rf "$work"
+          git worktree add --detach "$work"
+          cd "$work"
+          if git show-ref --verify --quiet refs/remotes/origin/fix-pack; then
+            git checkout -B fix-pack refs/remotes/origin/fix-pack
+          else
+            # First run: an orphan branch that holds only the published files.
+            git checkout --orphan fix-pack
+            git rm -rfq .
+            git clean -fdxq
+          fi
+          mkdir -p "v${VERSION}"
+          cp "$GITHUB_WORKSPACE/$PACK" "v${VERSION}/fix_pack.json"
+          if [ ! -f README.md ]; then
+            cat > README.md <<'README'
+          # fix-pack
+
+          This branch is generated from `main` by the "Publish fix pack" workflow
+          and must not be edited by hand. It holds one `v<version>/fix_pack.json`
+          per schema version, which ProtonShift downloads to pick up new Diagnose
+          rules. To change a rule, change `protonshift/core/data/fix_pack.json` on
+          `main` by pull request. The format is described in
+          [docs/fix-pack.md](https://github.com/I4cTime/protonshift/blob/main/docs/fix-pack.md).
+          README
+          fi
+          git add README.md "v${VERSION}/fix_pack.json"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "fix pack ${REVISION} (from ${SHA:0:7})"
+          # No force: a rejected push fails the run instead of losing a commit.
+          git push origin HEAD:refs/heads/fix-pack
+          {
+            echo "Published revision ${REVISION}, ${RULES} rules, as v${VERSION}/fix_pack.json on the fix-pack branch."
+          } >> "$GITHUB_STEP_SUMMARY"

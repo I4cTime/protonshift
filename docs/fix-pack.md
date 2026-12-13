@@ -7,9 +7,11 @@ that file. `protonshift/core/fix_pack.py` loads and validates it, and
 `tests/test_fix_pack.py` fails the build when the bundled pack breaks any rule
 written here. Change this document first, then the code.
 
-The bundled pack is `protonshift/core/data/fix_pack.json`. Fixes a user adds
-for themselves stay in `~/.config/protonshift/fixes/<appid>.json` in the
-version 1 shape (see "User fixes" below).
+The bundled pack is `protonshift/core/data/fix_pack.json`. The same file is
+published so that an installed app can pick up new rules without an app
+update (see "Distribution"). Fixes a user adds for themselves stay in
+`~/.config/protonshift/fixes/<appid>.json` in the version 1 shape (see "User
+fixes" below).
 
 ## Why the format is strict
 
@@ -43,7 +45,10 @@ than it has with Steam.
 - `format` must be exactly `protonshift-fix-pack`.
 - `version` is the schema version, an integer. A pack with a higher version
   than the app understands is rejected whole.
-- `revision` names this edition of the data: `YYYY.MM.N`.
+- `revision` names this edition of the data: `YYYY.MM.N`, where N is a
+  number of one to four digits. Revisions are ordered by their three numbers
+  (year, month, N), so `2026.12.2` is newer than `2026.11.9` and older than
+  `2026.12.10`. Every change to the pack gets a higher revision.
 - `rules` is a list. A rule that fails validation is dropped and reported;
   the other rules still load. (The test suite is stricter than the loader:
   for the bundled pack, any invalid rule fails the build.)
@@ -77,12 +82,24 @@ than it has with Steam.
 | `severity` | yes | `blocking` (the game will not start), `likely` (probably the reason for the trouble), or `advice` (a known tweak; nothing is wrong). |
 | `match` | yes | When the rule applies. See "Matching". |
 | `actions` | yes | What to change. May be empty for a rule that only explains. See "Actions". |
-| `source` | yes | An `https://` URL where the situation and the remedy can be checked: upstream source code, a public issue, or project documentation. |
+| `source` | yes | An `https://` URL where the situation and the remedy can be checked: upstream source code, a public issue, or project documentation. Its host must be on the list below. |
 | `verified` | yes | The date (`YYYY-MM-DD`) someone last checked the rule against its source. |
 
 Titles and causes are plain text. They are shown as text, never as markup,
 and may not be blank or contain line breaks or other control characters; the
-same goes for the text of a `manual` action.
+same goes for the text of a `manual` action. None of the three may contain a
+web address (`http://`, `https://` or `www.`, in any case): the one link a
+rule carries is its `source`. So that the check cannot be stepped around,
+none of the three may contain an invisible format character (a zero-width
+space, for example), and full-width and other compatibility forms of a
+character are read as the plain character.
+
+The host of `source` must be exactly one of `github.com`,
+`gitlab.winehq.org`, `bugs.winehq.org`, `gitlab.freedesktop.org`,
+`gitlab.steamos.cloud`, `help.steampowered.com`, `wiki.archlinux.org` and
+`docs.bazzite.gg`. The link is opened in the user's browser from inside the
+app, so a rule may only point at the places rules are drawn from. A URL with
+a user name, a password or a port is rejected.
 
 The loader is strict throughout. A key it does not know in a rule, `match`,
 `when` or an action rejects that rule, so a typo cannot silently produce a
@@ -243,6 +260,69 @@ in Heroic's `GamesConfig` folder, into the keys Heroic reads today
 (`enviromentOptions`, `wrapperOptions`, `launcherArgs`, `wineVersion`),
 after a snapshot, exactly as for Steam.
 
+## Distribution
+
+The pack in the repository is published as a plain file so that an installed
+app can use newer rules than the ones it shipped with.
+
+- Where: the branch `fix-pack` of the ProtonShift repository holds
+  `v<version>/fix_pack.json`, one file per schema version. The app downloads
+  `https://raw.githubusercontent.com/I4cTime/protonshift/fix-pack/v2/fix_pack.json`.
+  The address is fixed in the app. No setting, file or environment variable
+  changes it.
+- How it gets there: when a change to `protonshift/core/data/fix_pack.json`
+  (or to the publishing workflow itself) is merged to `main`, a workflow
+  checks the file once more and copies it to the branch; a file identical to
+  the published one is not published again. The tests run in a job that
+  cannot write to the repository, and the job that writes the branch installs
+  nothing. Before the merge, CI has already refused a pack in which any
+  rule fails validation, a rule without its sample in
+  `tests/test_fix_pack_rules.py`, and a changed pack whose revision is not
+  higher than the one on `main`.
+- When the app asks: never on its own account. The user is asked once
+  whether ProtonShift may look for new fixes; after a yes it asks at most
+  once a day, and "Check now" in Settings asks at any time. The request is a
+  plain download. It carries the app's name and version and nothing about
+  the user's games or machine.
+- The download: HTTPS only, from that one address. A redirect is not
+  followed, an answer other than 200 is a failed check, and a body larger
+  than the pack size limit (2 MB) is refused.
+
+A downloaded pack gets no more room than the bundled one. It goes through
+the same loader, with every limit in this document, and it is used only when
+all of these hold:
+
+1. The file is a pack this app understands: valid JSON without repeated
+   keys, the right `format`, exactly this app's `version`, a valid
+   `revision`, no unknown key at the top.
+2. Its revision is higher than that of the pack in use, whether that is the
+   bundled one or an earlier download. An older or equal pack is never
+   taken, so a pack cannot be rolled back from outside.
+3. At least one rule loads. A rule that fails validation is dropped, as for
+   any pack, and the others are used; an app that is older than a rule
+   skips that rule and keeps the rest. A pack in which no rule loads is
+   refused, because it would replace working rules with nothing.
+
+A pack that fails any of the three is discarded whole and the pack in use
+stays. The accepted file is kept in `~/.config/protonshift/fix-pack/` and is
+read through the same loader every time, so a copy that was changed on disk
+is checked like a fresh download. When the app itself is updated and its
+bundled pack is at least as new, the bundled pack is used. "Back to the
+built-in fixes" deletes the downloaded file, and the app remembers which
+revision was left: the daily check does not take that revision again, only a
+higher one. "Check now" takes any revision higher than the pack in use,
+the one that was left included.
+
+The whole pack in use comes from one file: rules from the bundled and the
+downloaded pack are never mixed. While a downloaded pack is in use, Diagnose
+says so on every finding that comes from a rule and names the revision.
+Nothing a rule proposes is applied without the preview and the user's click,
+whichever pack the rule came from. To withdraw a rule, publish a pack with a
+higher revision that no longer has it.
+
+A higher schema `version` is published as its own file next to the old one,
+so an app only ever downloads packs of the version it understands.
+
 ## User fixes
 
 A file under `~/.config/protonshift/fixes/<appid>.json` is a list of
@@ -277,8 +357,14 @@ game arguments.
    of the message; do not match on `err:` or `fixme:` alone.
 3. Check that the line does not also appear in the log of a game that runs
    fine. Many `fixme:` and some `err:` lines do.
-4. Add the rule to `fix_pack.json`, set `verified` to today, bump `revision`.
-5. Run `pytest tests/test_fix_pack.py`.
+4. Add the rule to `fix_pack.json`, set `verified` to today, raise
+   `revision`.
+5. Add the rule's sample to `tests/test_fix_pack_rules.py`: for a log rule
+   the real log line it must match, for any other rule its expected shape.
+6. Run `python -m protonshift.core.fix_pack_check protonshift/core/data/fix_pack.json`
+   and `pytest tests/test_fix_pack.py tests/test_fix_pack_rules.py`.
+
+`docs/adding-a-fix.md` walks through these steps with an example.
 
 To extend a rule to Heroic games, check that the line is printed by Wine,
 DXVK or VKD3D themselves (Proton's own script lines only reach a Steam

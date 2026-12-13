@@ -52,8 +52,11 @@ Roughly one module per integration or feature:
   `launch_check.py` and `proton_log.py` (Steam games and shortcuts),
   `heroic_check.py` and `heroic_log.py` (a Heroic game's settings and its
   last `launch.log`), `lutris_config.py` and `lutris_check.py` (a Lutris
-  game's merged settings), `fix_pack.py` (the bundled
-  `core/data/fix_pack.json` plus the user's fixes) and `system_checks.py`;
+  game's merged settings), `fix_pack.py` (the loader and its limits, the
+  bundled `core/data/fix_pack.json` plus the user's fixes),
+  `fix_pack_updates.py` (downloading a newer pack and choosing which pack
+  is in use), `fix_pack_check.py` (the command contributors and CI run on a
+  pack) and `system_checks.py`;
   `fix_apply.py` plans, applies and undoes a fix, with `snapshots.py`
   keeping what Undo needs. `health.py` turns a report into one state per
   game for the library.
@@ -188,6 +191,17 @@ shell. The format, the loader's limits and how to add a rule are in
 [docs/fix-pack.md](docs/fix-pack.md); `tests/test_fix_pack.py` enforces them
 for the bundled pack.
 
+A newer pack can be downloaded (`core/fix_pack_updates.py`, "Distribution"
+in docs/fix-pack.md). `FixPackController` (`fixPack` in QML) decides when:
+the Diagnose dialog asks once, and the answer is `fixPackUpdates` in
+`settings.json` (absent until answered). After a yes, `maybeCheck` runs
+shortly after start and each time the Diagnose dialog opens, and checks only
+when the last attempt is a day old; Settings' "Check now" always checks. Its
+jobs (status, check, back to the built-in pack) run one at a time on a
+worker. `packChanged` makes `app.py` scan the library's health again, and an
+open Diagnose dialog runs its diagnosis again. While a downloaded pack is in
+use, every finding from one of its rules carries a tag naming the revision.
+
 ## `qml/` - pages and design system
 
 `qml/App/` is a local QML module (see `qmldir`) providing:
@@ -254,10 +268,14 @@ runtime:
 
 - `test_core_safety.py` - path-traversal, command-injection, tolerant-decoding,
   and fail-closed-write regressions across `shader_cache`, `scopebuddy`,
-  `heroic_config`, `saves`, `vdf_config`, and the fix pack's action limits.
+  `heroic_config`, `saves`, `vdf_config`, the fix pack's action, source and
+  text limits, and the pack download (no redirect, only a higher revision).
 - `test_fix_pack.py` and `test_fix_pack_rules.py` - the pack loader against
   [docs/fix-pack.md](docs/fix-pack.md), and a real sample line for every log
   rule plus lines from healthy runs that no rule may match.
+- `test_fix_pack_updates.py`, `test_fix_pack_check.py` and
+  `test_fix_pack_ui_logic.py` - downloading and choosing a pack, the check
+  command, and `FixPackController`'s plain logic and order of work.
 - `test_diagnose_sources.py`, `test_heroic_*.py`, `test_lutris_*.py`,
   `test_fix_apply_heroic.py`, `test_snapshots.py` and `test_health.py` -
   Diagnose per launcher, Heroic apply and undo, the snapshot stores and the
@@ -270,18 +288,35 @@ runtime:
 
 CI (`.github/workflows/ci.yml`) runs `ruff check`, `pyside6-qmllint` over
 `protonshift/qml`, and `pytest`, on Python 3.11 and 3.12, with
-`QT_QPA_PLATFORM=offscreen` so nothing needs a real display.
+`QT_QPA_PLATFORM=offscreen` so nothing needs a real display. It also runs
+`python -m protonshift.core.fix_pack_check` on the bundled pack, and on a
+pull request fails a changed pack whose revision is not higher than the one
+on the base branch.
 
 ## Release flow
 
 1. Work on a feature branch; CI runs lint + qmllint + tests on every push
-   and on PRs into `main` (the only long-lived branch).
+   and on PRs into `main` (the only long-lived branch you work on;
+   `fix-pack` is written only by the publish workflow below).
 2. Open a PR into `main`; merge once checks are green.
 3. Tag the merge commit `vX.Y.Z` and publish a GitHub Release from that tag.
 4. Publishing the release triggers `.github/workflows/build-release.yml`,
    which builds the Flatpak bundle (via the local, network-enabled manifest -
    the same command documented in [flatpak/README.md](flatpak/README.md)) and
    uploads `io.github.i4ctime.protonshift-<tag>.flatpak` as a release asset.
+
+The fix pack has its own path, separate from app releases: a push to `main`
+that changes `protonshift/core/data/fix_pack.json` or the workflow file
+itself (or a manual run from `main`) triggers
+`.github/workflows/publish-fix-pack.yml`. Two jobs: `test` installs the dev
+dependencies and runs the pack tests with a read-only token; `publish`, which
+holds the write token, installs nothing and uses nothing from `test`. It runs
+the check command with the standard library only, refuses a pack whose
+revision is not higher than the published one, and commits the file as
+`v<version>/fix_pack.json` to the `fix-pack` branch, where installed apps
+download it (see "Distribution" in [docs/fix-pack.md](docs/fix-pack.md)). A
+file identical to the published one is not published again. It never
+force-pushes.
 
 There is no AppImage, `.deb`, or `.rpm` build anymore - Flatpak is the only
 distribution format.

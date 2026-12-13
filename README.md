@@ -87,6 +87,13 @@ keeps no log of a game's last run. Diagnose reads files and settings only
 and never starts the game. The rule format is in
 [docs/fix-pack.md](docs/fix-pack.md).
 
+New rules can arrive without an app update. The first time Diagnose opens it
+asks once whether to get new fixes automatically; after a yes ProtonShift
+checks GitHub at most once a day, otherwise only when you press "Check now"
+in Settings, Fixes. A check downloads one file and sends nothing about your
+games or PC, and a downloaded pack is held to the same limits as the
+built-in one ("Back to the built-in fixes" drops it).
+
 ### Library health
 
 After the library loads, every game is checked in the background, from its
@@ -229,6 +236,14 @@ Settings → Sounds adds optional interface sounds (three sets, a volume, and
 success/error chimes for saves and installs), and Settings → About shows the
 version, a manual update check, and where the app keeps its files.
 See [ARCHITECTURE.md](ARCHITECTURE.md) for how the design-system tokens work.
+
+## Know a fix?
+
+If you found what makes a game start or run on Linux, Diagnose can learn it.
+[Report a fix](https://github.com/I4cTime/protonshift/issues/new?template=fix_report.yml)
+with the log line and what fixed it; it does not need to be a finished rule.
+To write the rule yourself, [docs/adding-a-fix.md](docs/adding-a-fix.md) walks
+through it.
 
 ## Development
 

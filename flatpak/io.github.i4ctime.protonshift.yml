@@ -22,8 +22,13 @@ command: protonshift
 
 finish-args:
   - --share=ipc
-  # GE-Proton downloads (GitHub releases) and ProtonDB rating lookups.
-  # Both are user-initiated / opt-out; nothing else talks to the network.
+  # Outgoing HTTPS only; nothing listens. What talks to the network:
+  # - GE-Proton: the release list from GitHub (fetched when the app starts
+  #   and on Refresh) and the downloads the user starts.
+  # - ProtonDB rating lookups (opt-out, Settings -> Privacy).
+  # - The manual app update check (Settings -> About, on a button press).
+  # - The fix pack check (one file from GitHub): off until the user says
+  #   yes, then at most once a day; "Check now" in Settings at any time.
   - --share=network
   - --socket=wayland
   - --socket=fallback-x11

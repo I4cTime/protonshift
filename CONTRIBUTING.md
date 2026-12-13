@@ -39,7 +39,7 @@ keep in sync.
 
 ## Branches and commits
 
-- Base your work on **`main`** - it is the only long-lived branch; releases are tagged from it. Open a feature branch, then a PR.
+- Base your work on **`main`** - it is the only long-lived branch you work on; releases are tagged from it. (`fix-pack` is written only by a workflow; never open a PR against it.) Open a feature branch, then a PR.
 - Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/)
   (`feat:`, `fix:`, `chore:`, with optional scope - e.g. `fix(qml): …`),
   matching the existing history and the Dependabot config.
@@ -76,6 +76,16 @@ PySide6/QML threading pattern, and the release process.
 - **Theme parity:** a new palette in `Theme.qml` needs the matching id in
   `controllers/theme_controller.py`'s `_THEMES` with identical token keys -
   `tests/test_theme_parity.py` checks both.
+
+## Fix pack changes
+
+A change to `protonshift/core/data/fix_pack.json` (the rules behind Diagnose)
+needs a higher `revision`, the rule's sample in
+`tests/test_fix_pack_rules.py`, and a passing
+`python -m protonshift.core.fix_pack_check protonshift/core/data/fix_pack.json`.
+[docs/adding-a-fix.md](docs/adding-a-fix.md) walks through it, and
+[docs/fix-pack.md](docs/fix-pack.md) is the format reference. Not ready to
+write a rule? Open a "Report a fix" issue.
 
 ## Security issues
 

@@ -24,8 +24,10 @@ report is valid, a fix or mitigation timeline.
 
 ## Scope
 
-ProtonShift is a native desktop app: no HTTP server, no Electron, no remote
-attack surface by design. The security-relevant code paths are:
+ProtonShift is a native desktop app: no HTTP server, no Electron, and nothing
+listens on the network. It makes outgoing HTTPS requests only for the GE-Proton
+release list and downloads, ProtonDB ratings, the manual update check and the
+fix pack download below. The security-relevant code paths are:
 
 - **Filesystem writes to game/tool config** (`MangoHud.conf`, `scb.conf`,
   Heroic per-game JSON, Steam launch options, save backups, your own fixes,
@@ -39,6 +41,18 @@ attack surface by design. The security-relevant code paths are:
   `xrandr`, etc.) through `flatpak-spawn --host`. Anything that lets
   untrusted input reach these calls unsanitized - including `scb.conf`,
   which is bash-sourced at game launch - is a security issue.
+- **The fix pack download.** If the user allows it (asked once, off until
+  answered) or presses "Check now", `core/fix_pack_updates.py` downloads one
+  file over HTTPS from a fixed address on GitHub, the `fix-pack` branch of
+  this repository, with no redirect followed and a 2 MB limit. The file is
+  data, never executed: it goes through the same loader and limits as the
+  pack that ships with the app (`core/fix_pack.py`, contract in
+  [docs/fix-pack.md](docs/fix-pack.md)), is used only when its revision is
+  higher than the pack in use, and nothing it proposes is applied without
+  the user's click. It carries the same trust as an app release, because
+  whoever can write to this repository could ship either. A pack that gets
+  past the loader's limits to put free text into launch options, or a way
+  to make the app take a pack from another address, is a security issue.
 
 Bugs outside this scope (a game misbehaving, a UI glitch) are regular bug
 reports - use the [bug report template](.github/ISSUE_TEMPLATE/bug_report.yml)

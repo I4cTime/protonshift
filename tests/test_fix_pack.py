@@ -201,7 +201,7 @@ def test_bad_severity(bad: Any) -> None:
     [
         "https://github.com/ValveSoftware/Proton/issues/1",
         "https://gitlab.winehq.org/wine/wine/-/blob/master/dlls/ntdll/loader.c#L100",
-        "https://example.org/" + "a" * (300 - len("https://example.org/")),
+        "https://github.com/" + "a" * (300 - len("https://github.com/")),
     ],
 )
 def test_good_sources(good: str) -> None:
@@ -216,11 +216,21 @@ def test_good_sources(good: str) -> None:
         "ftp://x.org/y",
         "https://",
         "https:///path",
-        "https://ex ample.org/",
-        "https://example.org/\n",
-        "https://example.org/\ttab",
-        "https://example.org/" + "a" * 281,
-        "HTTPS://example.org/",
+        "https://git hub.com/",
+        "https://github.com/\n",
+        "https://github.com/\ttab",
+        "https://github.com/" + "a" * 282,
+        "HTTPS://github.com/",
+        "https://example.org/issue/1",
+        "https://www.github.com/x",
+        "https://api.github.com/x",
+        "https://github.com.evil.org/x",
+        "https://evilgithub.com/x",
+        "https://github.com@evil.org/x",
+        "https://user@github.com/x",
+        "https://user:pw@github.com/x",
+        "https://github.com:443/x",
+        "https://github.com:/x",
         "",
         None,
         3,
@@ -1118,14 +1128,15 @@ def test_missing_version_rejected() -> None:
 
 @pytest.mark.parametrize(
     "revision",
-    ["2026.11", "2026.13.1", "2026.00.1", "26.11.1", "2026.1.1", "2026.11.x", "2026.11.1\n", "", None, 2026],
+    ["2026.11", "2026.13.1", "2026.00.1", "26.11.1", "2026.1.1", "2026.11.x", "2026.11.1\n", "", None, 2026,
+     "2026.11.12345", "2026.11." + "9" * 5000],
 )
 def test_bad_revision(revision: Any) -> None:
     with pytest.raises(PackError, match="revision"):
         parse_pack(pack(revision=revision))
 
 
-@pytest.mark.parametrize("revision", ["2026.11.0", "2026.01.12", "2027.12.300"])
+@pytest.mark.parametrize("revision", ["2026.11.0", "2026.01.12", "2027.12.300", "2027.12.9999"])
 def test_good_revision(revision: str) -> None:
     assert parse_pack(pack(revision=revision)).revision == revision
 
@@ -1380,3 +1391,103 @@ def test_user_rules_text_truncation_and_default_title(user_dir: Path) -> None:
 def test_user_rules_only_for_that_game(user_dir: Path) -> None:
     write_user(user_dir, "570", [{"title": "t", "type": "env", "key": "A", "value": "1"}])
     assert user_rules("730") == []
+
+
+# --------------------------------------------------------------------------- #
+# source hosts, web addresses, revision order
+# --------------------------------------------------------------------------- #
+
+def test_source_hosts_are_the_contract_list() -> None:
+    assert fix_pack.SOURCE_HOSTS == {
+        "github.com", "gitlab.winehq.org", "bugs.winehq.org", "gitlab.freedesktop.org",
+        "gitlab.steamos.cloud", "help.steampowered.com", "wiki.archlinux.org", "docs.bazzite.gg",
+    }
+
+
+@pytest.mark.parametrize("host", sorted(fix_pack.SOURCE_HOSTS))
+def test_every_listed_host_is_accepted(host: str) -> None:
+    source = f"https://{host}/some/page"
+    assert parse_rule(rule(source=source)).source == source
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "See https://example.org for more",
+        "See http://example.org",
+        "See HTTPS://EXAMPLE.ORG",
+        "Visit www.example.org",
+        "Visit WWW.example.org",
+        "Visit Www.Example.Org now",
+    ],
+)
+def test_web_address_is_rejected_in_title_cause_and_manual_text(text: str) -> None:
+    rejects(rule(title=text), "title:")
+    rejects(rule(cause=text), "cause:")
+    rejects(with_actions({"type": "manual", "text": text}), "text:")
+
+
+_DISGUISED = [
+    "www\u200b.example.org",
+    "ww\u200bw.example.org",
+    "https\u200b://example.org",
+    "ht\u200btps://example.org",
+    "ww\u00adw.example.org",
+    "\uff57\uff57\uff57.example.org",
+    "\uff48\uff54\uff54\uff50\uff53://example.org",
+    "See \uff37\uff37\uff37.example.org",
+]
+
+
+@pytest.mark.parametrize("text", _DISGUISED)
+def test_a_disguised_web_address_is_rejected_in_title_cause_and_manual_text(text: str) -> None:
+    rejects(rule(title=text), "title:")
+    rejects(rule(cause=text), "cause:")
+    rejects(with_actions({"type": "manual", "text": text}), "text:")
+
+
+def test_an_invisible_character_is_named_as_such() -> None:
+    rejects(rule(title="Plain\u200btitle"), "contains an invisible character")
+
+
+def test_text_without_a_web_address_is_fine() -> None:
+    parsed = parse_rule(with_actions({"type": "manual", "text": "Install the vulkan driver package."}))
+    assert parsed.actions[0].type == "manual"
+
+
+def test_user_fixes_may_hold_a_web_address(user_dir: Path) -> None:
+    write_user(user_dir, "570", [
+        {"title": "see https://example.org", "description": "or www.example.org", "type": "env",
+         "key": "DXVK_HUD", "value": "fps"},
+    ])
+    (only,) = user_rules("570")
+    assert only.title == "see https://example.org"
+    assert only.cause == "or www.example.org"
+
+
+def test_user_fixes_may_hold_an_invisible_character(user_dir: Path) -> None:
+    write_user(user_dir, "570", [
+        {"title": "www\u200b.example.org", "description": "plain", "type": "env", "key": "DXVK_HUD", "value": "fps"},
+    ])
+    (only,) = user_rules("570")
+    assert only.title == "www\u200b.example.org"
+
+
+def test_revision_key_orders_by_the_three_numbers() -> None:
+    key = fix_pack.revision_key
+    assert key("2026.12.10") > key("2026.12.2") > key("2026.11.9")
+    assert key("2027.01.1") > key("2026.12.99")
+    assert key("2026.11.5") == (2026, 11, 5)
+    assert key("2026.11.5") == key("2026.11.5")
+
+
+@pytest.mark.parametrize("bad", ["", "2026.13.1", "2026.00.1", "26.11.1", "2026.11", "2026.11.1\n", "v2026.11.1",
+                                 "2026.11.x", None, 5,
+                                 "2026.11.12345", "2026.11." + "9" * 5000])
+def test_revision_key_rejects_what_is_not_a_revision(bad: Any) -> None:
+    with pytest.raises(PackError):
+        fix_pack.revision_key(bad)
+
+
+def test_the_old_size_limit_name_still_works() -> None:
+    assert fix_pack._MAX_PACK_BYTES == fix_pack.MAX_PACK_BYTES == 2 * 1024 * 1024

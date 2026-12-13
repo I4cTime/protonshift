@@ -10,9 +10,10 @@ import App
 // one-click fix that can be undone. Works for every launcher: Steam games and
 // Heroic games can be fixed, a Non-Steam shortcut's fix is copied, and a
 // Lutris game only ever gets the steps (ProtonShift never writes Lutris).
-// The page hands in the game, the controller (`diagnose`) and the sound
-// player; everything else is read from the controller, which only ever gives
-// plain rows and maps.
+// The page hands in the game, the controller (`diagnose`), the sound player
+// and the fix pack updater (`fixPack`); everything else is read from the
+// controller, which only ever gives plain rows and maps. The first time it
+// opens, the dialog asks once whether ProtonShift may get new fixes on its own.
 PsDialog {
     id: dlg
     objectName: "diagnoseDialog"
@@ -24,6 +25,7 @@ PsDialog {
     // --- set by the page ------------------------------------------------------
     property var controller: null          // DiagnoseController
     property var soundPlayer: null         // SoundController
+    property var packUpdates: null         // FixPackController
     property var game: ({})                // the selected library row
     property bool launchDirty: false       // the launch options editor has unsaved edits
     property string protondbTier: ""       // "" when unknown or lookups are off
@@ -47,6 +49,9 @@ PsDialog {
     readonly property string settingsReason: dlg.current ? dlg.controller.settingsReason : ""
     readonly property string readOnlyReason: dlg.current ? dlg.controller.readOnlyReason : ""
     readonly property var preview: dlg.ready ? dlg.controller.preview : ({})
+    // never asked whether ProtonShift may get new fixes on its own
+    property bool packStale: false         // a new pack arrived and the list is not remade yet
+    readonly property bool askUpdates: dlg.packUpdates !== null && dlg.packUpdates.choice === "unset"
     // a result sound for a run the user started (not the re-run after a fix)
     property bool announce: false
     property bool showOk: false
@@ -93,6 +98,15 @@ PsDialog {
         if (!dlg.ready || dlg.gameId.length === 0)
             return
         dlg.announce = true
+        dlg.packStale = false   // this run reads the pack in use now
+        dlg.controller.run(dlg.game, dlg.protondbTier)
+    }
+    function rerunForPack() {
+        if (!dlg.packStale || !dlg.opened || !dlg.ready || dlg.gameId.length === 0)
+            return
+        if (dlg.busy || dlg.preview.findingId)
+            return
+        dlg.packStale = false
         dlg.controller.run(dlg.game, dlg.protondbTier)
     }
     function launcherWarning() {
@@ -101,11 +115,19 @@ PsDialog {
         return "Steam is running. It rewrites its settings when it closes, so a fix applied now can be lost. Quit Steam first."
     }
 
-    onOpened: { dlg.showOk = false; dlg.runDiagnosis() }
+    onOpened: {
+        dlg.showOk = false
+        dlg.runDiagnosis()
+        // after a yes, at most once a day; a newer pack runs the diagnosis again (below)
+        if (dlg.packUpdates) dlg.packUpdates.maybeCheck()
+    }
     // another game selected while open: diagnose that one, never show the old list
     onGameIdChanged: if (dlg.opened) { dlg.showOk = false; dlg.runDiagnosis() }
     onSourceChanged: if (dlg.opened) { dlg.showOk = false; dlg.runDiagnosis() }
-    onClosed: if (dlg.ready) dlg.controller.clearPreview()
+    onClosed: {
+        dlg.packStale = false
+        if (dlg.ready) dlg.controller.clearPreview()
+    }
 
     Connections {
         target: dlg.controller
@@ -121,6 +143,19 @@ PsDialog {
             else dlg.play("success")
         }
     }
+    // A newer pack (or the built-in one again): the list on screen came from
+    // the old one, so it is made again. A diagnosis still running is started
+    // over (it may have read the old pack). While the user is looking at a
+    // fix or one is being applied, it waits until that is over.
+    Connections {
+        target: dlg.packUpdates
+        function onPackChanged() {
+            dlg.packStale = true
+            dlg.rerunForPack()
+        }
+    }
+    onBusyChanged: Qt.callLater(dlg.rerunForPack)
+    onPreviewChanged: Qt.callLater(dlg.rerunForPack)
 
     // A one-line notice with a tone. Used for the "before you start" banners.
     component Banner: Rectangle {
@@ -247,6 +282,68 @@ PsDialog {
             }
 
             // ===== 2. banners ==================================================
+            // Asked once: may ProtonShift get new fixes on its own? Gone for
+            // good once answered; Settings can change the answer.
+            Rectangle {
+                id: askBanner
+                Layout.fillWidth: true
+                visible: dlg.askUpdates
+                implicitHeight: askRow.implicitHeight + 2 * Theme.spaceSm
+                radius: Theme.radiusSm
+                color: Theme.surfaceElevated
+                border.width: 1
+                border.color: Theme.primary
+                Accessible.role: Accessible.Grouping
+                Accessible.name: askTitle.text
+                Accessible.description: askText.text
+
+                RowLayout {
+                    id: askRow
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.margins: Theme.spaceSm
+                    spacing: Theme.spaceSm
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Text {
+                            id: askTitle
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            text: "Get new fixes automatically?"
+                            color: Theme.text
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fsSmall
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            id: askText
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            text: "ProtonShift checks GitHub once a day and downloads one file; it sends nothing "
+                                  + "about your games or PC, and you can change this in Settings."
+                            color: Theme.muted
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fsCaption
+                        }
+                    }
+                    PsButton {
+                        text: "No"
+                        primary: false
+                        implicitHeight: 32
+                        Accessible.name: "No, only check for new fixes when I press Check now in Settings"
+                        onClicked: dlg.packUpdates.setAutomatic(false)
+                    }
+                    PsButton {
+                        text: "Yes"
+                        primary: false
+                        implicitHeight: 32
+                        Accessible.name: "Yes, get new fixes automatically"
+                        onClicked: dlg.packUpdates.setAutomatic(true)
+                    }
+                }
+            }
             Banner {
                 // the game's own settings could not be read: say so before anything else
                 visible: !dlg.running && dlg.settingsReason.length > 0
@@ -440,6 +537,29 @@ PsDialog {
                                                     anchors.centerIn: parent
                                                     text: "yours"
                                                     color: Theme.primaryBright
+                                                    font.family: Theme.fontFamily
+                                                    font.pixelSize: 10
+                                                    font.weight: Font.DemiBold
+                                                }
+                                            }
+                                            // a rule from a downloaded pack names it (nothing for the built-in one)
+                                            Rectangle {
+                                                visible: (row.finding.packTag || "").length > 0
+                                                Layout.alignment: Qt.AlignTop
+                                                implicitWidth: packText.implicitWidth + 12
+                                                implicitHeight: 18
+                                                radius: 9
+                                                color: Theme.surfaceElevated
+                                                border.width: 1
+                                                border.color: Theme.borderStrong
+                                                Accessible.role: Accessible.StaticText
+                                                Accessible.name: "From the " + (row.finding.packTag || "").toLowerCase()
+                                                Text {
+                                                    id: packText
+                                                    anchors.centerIn: parent
+                                                    text: row.finding.packTag || ""
+                                                    textFormat: Text.PlainText
+                                                    color: Theme.muted
                                                     font.family: Theme.fontFamily
                                                     font.pixelSize: 10
                                                     font.weight: Font.DemiBold

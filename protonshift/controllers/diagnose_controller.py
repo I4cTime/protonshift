@@ -38,6 +38,7 @@ LUTRIS_READ_ONLY = "ProtonShift reads Lutris settings but never changes them. Fo
 _WRITABLE = ("steam", "heroic")  # the sources a fix can be applied to
 # Preview rows shown on one line ("build: before -> after"); the rest are blocks.
 _LINE_ROWS = frozenset({"Proton build", "Wine or Proton build"})
+_PACK_ORIGINS = ("log", "pack")  # finding origins that come from a fix pack rule
 
 
 def launcher_name(source: str) -> str:
@@ -108,11 +109,35 @@ def preview_rows(change: fix_apply.Change) -> list[dict]:
     ]
 
 
+def pack_tag(finding_origin: str, pack_origin: str, pack_revision: str) -> str:
+    """The tag on a finding that came from a downloaded pack's rule ("Downloaded fixes 2026.12.1"); "" otherwise.
+
+    Only rule findings (``log`` and ``pack``) carry it: a built-in check, a
+    check of this PC and the user's own fix do not come from the pack.
+    """
+    if pack_origin != "downloaded" or finding_origin not in _PACK_ORIGINS:
+        return ""
+    return f"Downloaded fixes {pack_revision}".strip()
+
+
+def pack_info(report: diagnose.Report | None) -> dict[str, str]:
+    """The pack the report's rules came from: ``packRevision`` and ``packOrigin``."""
+    if report is None:
+        return {"packRevision": "", "packOrigin": "bundled"}
+    return {"packRevision": report.pack_revision,
+            "packOrigin": "downloaded" if report.pack_origin == "downloaded" else "bundled"}
+
+
 def finding_rows(report: diagnose.Report) -> list[dict]:
-    """The report's findings as rows; a game ProtonShift never writes offers no fix to apply."""
+    """The report's findings as rows; a game ProtonShift never writes offers no fix to apply.
+
+    ``packTag`` names the downloaded pack on a finding that came from one of its rules.
+    """
     rows = [diagnose.to_row(f, markers=True) for f in report.findings]
-    if report.source == "lutris":
-        for row in rows:
+    info = pack_info(report)
+    for row in rows:
+        row["packTag"] = pack_tag(str(row["origin"]), info["packOrigin"], info["packRevision"])
+        if report.source == "lutris":
             row["canApply"] = False
     return rows
 
@@ -221,6 +246,16 @@ class DiagnoseController(QObject):
         """False for shortcuts, Lutris games and settings that could not be read."""
         report = self._report
         return bool(report and report.can_apply and report.source in _WRITABLE)
+
+    @Property(str, notify=reportChanged)
+    def packRevision(self) -> str:
+        """The revision of the fix pack the report's rules came from; "" before a report."""
+        return pack_info(self._report)["packRevision"]
+
+    @Property(str, notify=reportChanged)
+    def packOrigin(self) -> str:
+        """``"bundled"`` or ``"downloaded"``: whether that pack came with the app."""
+        return pack_info(self._report)["packOrigin"]
 
     @Property(bool, notify=reportChanged)
     def isShortcut(self) -> bool:

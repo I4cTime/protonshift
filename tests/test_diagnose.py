@@ -38,7 +38,7 @@ def facts(**overrides: Any) -> Facts:
 def rule(**overrides: Any) -> fix_pack.Rule:
     raw: dict[str, Any] = {
         "id": "test-rule", "title": "A test rule", "cause": "Because of a test.", "severity": "advice",
-        "match": {"app_ids": ["100"]}, "actions": [], "source": "https://example.org/issue/1",
+        "match": {"app_ids": ["100"]}, "actions": [], "source": "https://github.com/example/example/issues/1",
         "verified": "2026-11-16",
     }
     raw.update(overrides)
@@ -208,7 +208,7 @@ def test_app_ids() -> None:
     assert found is not None
     assert (found.id, found.severity, found.origin, found.evidence) == ("test-rule", "advice", "pack", "")
     assert found.actions == (Action("game_arg", value="-dx11"),)
-    assert found.source == "https://example.org/issue/1"
+    assert found.source == "https://github.com/example/example/issues/1"
     assert rule_finding(r, facts(app_id="300")) is None
 
 

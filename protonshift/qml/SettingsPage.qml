@@ -5,8 +5,9 @@ import QtQuick.Layouts
 import App
 
 // Settings: everything that is about ProtonShift itself rather than about a
-// game - the look (`themeCtl`), the interface sounds (`sounds`), the one
-// network opt-out (`protondb`), and what version this is (`about`).
+// game - the look (`themeCtl`), the interface sounds (`sounds`), the
+// ProtonDB opt-out (`protondb`), the fixes behind Diagnose (`fixPack`), and
+// what version this is (`about`).
 ColumnLayout {
     id: page
     spacing: Theme.spaceLg
@@ -51,6 +52,8 @@ ColumnLayout {
     }
     // set while an update check is running, to play its result sound once
     property bool wasChecking: false
+    // set when the user presses Check now under Fixes, to play its result sound once
+    property bool packCheckAsked: false
 
     component FieldLabel: Text {
         color: Theme.muted
@@ -88,7 +91,7 @@ ColumnLayout {
     PsSectionHeader {
         Layout.fillWidth: true
         text: "Settings"
-        subtitle: "Appearance, sounds, privacy, and about"
+        subtitle: "Appearance, sounds, privacy, fixes, and about"
     }
 
     ScrollView {
@@ -621,6 +624,109 @@ ColumnLayout {
                 }
             }
 
+            // --- Fixes -----------------------------------------------------------
+            // The rules behind Diagnose: which pack is in use, and getting a
+            // newer one (docs/fix-pack.md, "Distribution").
+            PsCard {
+                id: fixesCard
+                objectName: "fixesCard"
+                Layout.fillWidth: true
+                Layout.preferredHeight: fixesCol.implicitHeight + 2 * Theme.spaceLg
+                ColumnLayout {
+                    id: fixesCol
+                    anchors.fill: parent
+                    anchors.margins: Theme.spaceLg
+                    spacing: Theme.space
+
+                    // sound for the result of a check the user asked for
+                    Connections {
+                        target: fixPack
+                        function onCheckingChanged() {
+                            if (fixPack.checking || !page.packCheckAsked)
+                                return
+                            page.packCheckAsked = false
+                            var bad = fixPack.lastOutcome === "failed" || fixPack.lastOutcome === "refused"
+                            sounds.play(bad ? "error" : "success")
+                        }
+                    }
+
+                    PsSectionHeader {
+                        Layout.fillWidth: true
+                        text: "Fixes"
+                        subtitle: "The known problems Diagnose looks for. Newer ones can arrive without a new version of ProtonShift."
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: text.length > 0
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: fixPack.summary
+                        color: Theme.text
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fsSmall
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
+                    }
+
+                    PsSwitchRow {
+                        Layout.fillWidth: true
+                        text: "Get new fixes automatically"
+                        subtitle: "Once a day ProtonShift downloads one file from GitHub. Nothing about your games or PC is sent."
+                        checked: fixPack.choice === "on"
+                        onToggled: fixPack.setAutomatic(value)
+                    }
+
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: Theme.spaceSm
+                        PsButton {
+                            text: fixPack.checking ? "Checking…" : "Check now"
+                            primary: false
+                            implicitHeight: 32
+                            enabled: !fixPack.checking
+                            Accessible.name: "Check now for new fixes"
+                            onClicked: { page.packCheckAsked = true; fixPack.checkNow() }
+                        }
+                        PsButton {
+                            visible: fixPack.downloaded
+                            text: "Back to the built-in fixes"
+                            primary: false
+                            implicitHeight: 32
+                            sound: "back"
+                            enabled: !fixPack.checking
+                            Accessible.name: "Delete the downloaded fixes and go back to the built-in ones"
+                            onClicked: fixPack.useBuiltIn()
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Hint {
+                            textFormat: Text.PlainText
+                            text: fixPack.checking ? "Checking GitHub for new fixes…"
+                                  : (fixPack.lastChecked.length > 0 ? "Last checked " + fixPack.lastChecked + "."
+                                                                      : "Not checked yet.")
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            visible: !fixPack.checking && text.length > 0
+                            wrapMode: Text.WordWrap
+                            // the message can quote the downloaded file: always plain text
+                            textFormat: Text.PlainText
+                            text: fixPack.lastMessage
+                            color: (fixPack.lastOutcome === "failed" || fixPack.lastOutcome === "refused") ? Theme.danger
+                                   : (fixPack.lastOutcome === "updated" ? Theme.success : Theme.muted)
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fsCaption
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
+                        }
+                    }
+                }
+            }
+
             // --- About -----------------------------------------------------------
             PsCard {
                 Layout.fillWidth: true
@@ -747,8 +853,8 @@ ColumnLayout {
                         font.pixelSize: Theme.fsCaption
                     }
                     Hint {
-                        text: "ProtonShift never checks on its own - only when you press the button. It asks GitHub "
-                              + "for the newest release and sends nothing about you or your games."
+                        text: "ProtonShift never checks for a new version on its own, only when you press the button. "
+                              + "It asks GitHub for the newest release and sends nothing about you or your games."
                     }
 
                     Divider {}

@@ -9,6 +9,7 @@ from .about_controller import AboutController
 from .diagnose_controller import DiagnoseController
 from .display_controller import DisplayController
 from .env_controller import EnvController
+from .fix_pack_controller import FixPackController
 from .game_tools_controller import GameToolsController
 from .gamepad_controller import GamepadController
 from .games_controller import GamesController
@@ -36,6 +37,7 @@ __all__ = [
     "DiagnoseController",
     "DisplayController",
     "EnvController",
+    "FixPackController",
     "GameToolsController",
     "GamepadController",
     "GamesController",

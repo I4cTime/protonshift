@@ -1998,6 +1998,7 @@ RowLayout {
         id: diagnoseDialog
         controller: diagnose
         soundPlayer: sounds
+        packUpdates: fixPack
         game: page.selectedGame
         launchDirty: launch.dirty
         protondbTier: (library.selected.source === "steam" && protondb.enabled && protondb.loaded) ? protondb.tierLabel : ""

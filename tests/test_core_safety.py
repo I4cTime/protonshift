@@ -401,7 +401,7 @@ def _pack_rule(*actions: dict) -> dict:
         "severity": "blocking",
         "match": {"log": [r"wine: could not load kernel32\.dll"]},
         "actions": list(actions),
-        "source": "https://example.org/issue/1",
+        "source": "https://github.com/example/example/issues/1",
         "verified": "2026-11-16",
     }
 
@@ -561,3 +561,183 @@ def test_heroic_snapshot_rejects_bad_id(bad_id: str, tmp_path: Path, monkeypatch
     assert snapshots.heroic_history(bad_id) == []
     # nothing was created anywhere under the home folder
     assert not (tmp_path / ".config").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Downloaded fix packs: the new boundaries (docs/fix-pack.md, "Distribution")
+# --------------------------------------------------------------------------- #
+
+def _source_rule(source: str) -> dict:
+    return {**_pack_rule(), "source": source}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "https://example.org/x",
+        "https://github.com.evil.org/x",
+        "https://evil.org/github.com/x",
+        "https://www.github.com/x",
+        "https://raw.githubusercontent.com/x/y",
+        "https://github.com@evil.org/x",
+        "https://evil.org@github.com/x",
+        "https://user:pw@github.com/x",
+        "https://github.com:8443/x",
+        "http://github.com/x",
+    ],
+)
+def test_fix_pack_source_must_be_on_the_host_list(source: str) -> None:
+    with pytest.raises(PackError):
+        parse_rule(_source_rule(source))
+
+
+@pytest.mark.parametrize("field", ["title", "cause"])
+@pytest.mark.parametrize("text", ["go to https://evil.org", "http://evil.org", "WWW.evil.org", "HtTpS://x"])
+def test_fix_pack_text_carries_no_web_address(field: str, text: str) -> None:
+    with pytest.raises(PackError):
+        parse_rule({**_pack_rule(), field: text})
+    with pytest.raises(PackError):
+        parse_rule(_pack_rule({"type": "manual", "text": text}))
+
+
+@pytest.fixture
+def pack_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    return tmp_path
+
+
+def _published(revision: str, **rule_over: object) -> bytes:
+    rule = {**_pack_rule(), "id": "published-rule", **rule_over}
+    return json.dumps({"format": "protonshift-fix-pack", "version": 2, "revision": revision,
+                       "rules": [rule]}).encode("utf-8")
+
+
+def test_a_download_is_never_redirected(pack_home: Path) -> None:
+    import http.server
+    import threading
+
+    from protonshift.core import fix_pack_updates
+
+    class Redirect(http.server.BaseHTTPRequestHandler):
+        hits: list[str] = []
+
+        def log_message(self, *_a: object) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            type(self).hits.append(self.path)
+            self.send_response(301)
+            self.send_header("Location", "/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(fix_pack_updates.FetchError):
+            fix_pack_updates._open(f"http://127.0.0.1:{httpd.server_address[1]}/pack", 5.0)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert Redirect.hits == ["/pack"]
+
+
+def test_an_oversize_pack_is_refused_and_never_stored(pack_home: Path) -> None:
+    from protonshift.core import fix_pack, fix_pack_updates
+
+    body = _published("2030.01.1") + b" " * fix_pack.MAX_PACK_BYTES
+    result = fix_pack_updates.check(fetch=lambda: body, now=10.0)
+    assert result.outcome == "refused"
+    assert not (fix_pack_updates.store_dir() / "pack.json").exists()
+
+
+def _revisions() -> dict[str, str]:
+    """Older, equal and higher revisions, all built from the bundled one."""
+    from protonshift.core import fix_pack
+
+    bundled = fix_pack.load_bundled_pack().revision
+    year, month, _ = fix_pack.revision_key(bundled)
+    return {"equal": bundled, "older-year": f"{year - 1}.12.9", "older-month-high-n": f"{year - 1}.{month:02d}.99"}
+
+
+@pytest.mark.parametrize("kind", ["equal", "older-year", "older-month-high-n"])
+def test_only_a_higher_revision_is_taken(pack_home: Path, kind: str) -> None:
+    from protonshift.core import fix_pack_updates
+
+    result = fix_pack_updates.check(fetch=lambda: _published(_revisions()[kind]), now=10.0)
+    assert result.outcome == "current"
+    assert fix_pack_updates.active_pack().origin == "bundled"
+    assert not (fix_pack_updates.store_dir() / "pack.json").exists()
+
+
+@pytest.mark.parametrize("number", ["12345", "9" * 5000])
+def test_a_revision_number_is_bounded_to_four_digits(pack_home: Path, number: str) -> None:
+    from protonshift.core import fix_pack, fix_pack_updates
+
+    revision = f"{fix_pack.revision_key(fix_pack.load_bundled_pack().revision)[0] + 1}.01.{number}"
+    with pytest.raises(fix_pack.PackError):
+        fix_pack.revision_key(revision)
+    result = fix_pack_updates.check(fetch=lambda: _published(revision), now=10.0)
+    assert result.outcome == "refused"
+    assert (fix_pack_updates.store_dir() / "state.json").is_file()
+    assert fix_pack_updates.active_pack().origin == "bundled"
+
+
+def test_the_revision_that_was_left_is_not_taken_by_an_automatic_check(pack_home: Path) -> None:
+    from protonshift.core import fix_pack, fix_pack_updates
+
+    year = fix_pack.revision_key(fix_pack.load_bundled_pack().revision)[0]
+    body = _published(f"{year + 1}.01.1")
+    assert fix_pack_updates.check(fetch=lambda: body, now=10.0).outcome == "updated"
+    assert fix_pack_updates.reset() is True
+    assert fix_pack_updates.check(fetch=lambda: body, now=20.0, automatic=True).outcome == "current"
+    assert fix_pack_updates.active_pack().origin == "bundled"
+    # "Check now" takes the revision that was left
+    assert fix_pack_updates.check(fetch=lambda: body, now=30.0).outcome == "updated"
+
+
+@pytest.mark.parametrize("text", [
+    "www\u200b.example.org", "ww\u00adw.example.org", "https\u200b://example.org", "ht\u2060tps://example.org",
+    "\uff57\uff57\uff57.example.org", "\uff48\uff54\uff54\uff50\uff53://example.org",
+])
+def test_a_disguised_web_address_is_refused_in_pack_text(text: str) -> None:
+    with pytest.raises(PackError):
+        parse_rule({**_pack_rule(), "title": text})
+    with pytest.raises(PackError):
+        parse_rule({**_pack_rule(), "cause": text})
+    with pytest.raises(PackError):
+        parse_rule(_pack_rule({"type": "manual", "text": text}))
+
+
+def test_a_pack_with_a_forbidden_rule_does_not_become_the_only_rules(pack_home: Path) -> None:
+    from protonshift.core import fix_pack_updates
+
+    body = _published("2030.01.1", actions=[{"type": "env", "key": "LD_PRELOAD", "value": "x"}])
+    assert fix_pack_updates.check(fetch=lambda: body, now=10.0).outcome == "refused"
+    assert fix_pack_updates.active_pack().origin == "bundled"
+
+
+def test_a_stored_pack_that_was_tampered_with_is_not_used(pack_home: Path) -> None:
+    from protonshift.core import fix_pack_updates
+
+    body = _published("2030.01.1")
+    assert fix_pack_updates.check(fetch=lambda: body, now=10.0).outcome == "updated"
+    path = fix_pack_updates.store_dir() / "pack.json"
+    assert fix_pack_updates.active_pack().origin == "downloaded"
+    path.write_bytes(body.replace(b"https://github.com/example/example/issues/1", b"https://evil.org/x"))
+    assert fix_pack_updates.active_pack().origin == "bundled"
+    # a rule that was made to carry shell text after the download
+    path.write_bytes(_published("2030.01.1", actions=[{"type": "env", "key": "PROTON_X", "value": "1;reboot"}]))
+    assert fix_pack_updates.active_pack().origin == "bundled"
+
+
+def test_a_symlinked_stored_pack_is_not_used(pack_home: Path, tmp_path: Path) -> None:
+    from protonshift.core import fix_pack_updates
+
+    outside = tmp_path / "outside.json"
+    outside.write_bytes(_published("2030.01.1"))
+    base = fix_pack_updates.store_dir()
+    base.mkdir(parents=True)
+    (base / "pack.json").symlink_to(outside)
+    assert fix_pack_updates.active_pack().origin == "bundled"
