@@ -65,7 +65,7 @@ _MAX_USER_SNIPPET = 500
 # Always used with fullmatch: ``$`` would also accept a trailing newline, and
 # ``\d`` accepts digits from any script.
 _ID_RE = re.compile(r"[a-z0-9-]{3,64}")
-_REVISION_RE = re.compile(r"[0-9]{4}\.(0[1-9]|1[0-2])\.[0-9]+")
+_REVISION_RE = re.compile(r"[0-9]{4}\.(0[1-9]|1[0-2])\.[0-9]{1,4}")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _APP_ID_RE = re.compile(r"[0-9]+")
 _KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -199,9 +199,16 @@ def _text(value: object, where: str, max_len: int) -> str:
 
 
 def _plain_text(value: object, where: str, max_len: int) -> str:
-    """Pack text shown to the user: :func:`_text`, and no web address in it."""
+    """Pack text shown to the user: :func:`_text`, no invisible character, no web address.
+
+    An invisible format character (category ``Cf``) could split ``www.`` or
+    ``https://`` so the check misses it, so it is refused. Compatibility forms
+    (full-width letters and the like) are read as the plain character.
+    """
     text = _text(value, where, max_len)
-    if _WEB_ADDRESS_RE.search(text):
+    if any(unicodedata.category(ch) == "Cf" for ch in text):
+        raise PackError(f"{where}: contains an invisible character")
+    if _WEB_ADDRESS_RE.search(unicodedata.normalize("NFKC", text)):
         raise PackError(f"{where}: must not contain a web address")
     return text
 

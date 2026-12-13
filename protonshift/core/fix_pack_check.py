@@ -25,7 +25,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--newer-than", type=Path, metavar="OLD",
                         help="require a revision higher than this pack's, unless the files are identical")
     args = parser.parse_args(argv)
+    try:
+        return _check(args)
+    except Exception as exc:  # noqa: BLE001 - a contributor gets a plain line, not a traceback
+        print(f"{args.pack}: could not be checked ({type(exc).__name__})", file=sys.stderr)
+        return 1
 
+
+def _check(args: argparse.Namespace) -> int:
     try:
         pack = fix_pack.load_pack(args.pack)
     except fix_pack.PackError as exc:
