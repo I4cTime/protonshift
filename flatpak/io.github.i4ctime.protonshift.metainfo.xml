@@ -76,6 +76,11 @@
   </developer>
 
   <releases>
+    <release version="1.4.0" date="2026-12-13">
+      <description>
+        <p>Your game won't start: find out why. Diagnose gives each Steam, Heroic or Lutris game one ranked list of what is wrong, drawn from its settings, its last log, this PC and a set of checked rules. For Steam and Heroic games, "Fix this" shows the change first, saves a snapshot, and can be undone. The library marks every game that needs attention, the System page gains a Game readiness card, and new fixes can arrive without an app update (asked once, off until you say yes). Navigation is grouped into Fix, Tune and This PC. The 14 old built-in known fixes are gone, replaced by rules checked against their sources. Fixes: the Proton version picker now uses the names Steam knows, and Heroic settings inherited from its defaults are shown as they are.</p>
+      </description>
+    </release>
     <release version="1.3.2" date="2026-10-13">
       <description>
         <p>Fixes: the per-game tools panel no longer gets stuck loading after switching games, deleting a prefix only ever deletes an actual Wine or Proton prefix, and the Flatpak now lists Lutris games, keeps Winetricks installs non-interactive and detects GNOME's gdctl for ScopeBuddy.</p>
