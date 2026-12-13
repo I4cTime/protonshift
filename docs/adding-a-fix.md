@@ -1,8 +1,8 @@
 # Adding a fix
 
 This guide takes you from a line in a game's log to a rule that is merged and
-reaches every ProtonShift install. You do not need to have seen the repository
-before. If you only want to tell us about a fix and leave the rule to someone
+published, where ProtonShift installs can pick it up without an app update.
+You do not need to have seen the repository before. If you only want to tell us about a fix and leave the rule to someone
 else, open the [Report a fix](https://github.com/I4cTime/protonshift/issues/new?template=fix_report.yml)
 form instead.
 
