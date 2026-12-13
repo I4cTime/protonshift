@@ -26,8 +26,13 @@ finish-args:
   # --device=input needs flatpak >= 1.16
   - --require-version=1.16.0
   - --share=ipc
-  # GE-Proton downloads (GitHub releases) and ProtonDB rating lookups.
-  # Both are user-initiated / opt-out; nothing else talks to the network.
+  # What uses the network:
+  # - GE-Proton: the release list from GitHub (fetched when the app starts
+  #   and on Refresh) and the downloads the user starts.
+  # - ProtonDB rating lookups (opt-out, Settings -> Privacy).
+  # - The manual app update check (Settings -> About, on a button press).
+  # - The fix pack check (one file from GitHub): off until the user says
+  #   yes, then at most once a day; "Check now" in Settings at any time.
   - --share=network
   - --socket=wayland
   - --socket=fallback-x11
@@ -60,8 +65,14 @@ finish-args:
   - --filesystem=~/.var/app/com.valvesoftware.Steam
   - --filesystem=~/.config/heroic
   - --filesystem=~/.var/app/com.heroicgameslauncher.hgl
+  # A native Heroic's launch logs, read only: Diagnose reads the end of a
+  # game's last log. (A Flatpak Heroic keeps them in its own folder above.)
+  - --filesystem=~/.local/state/Heroic:ro
   # Lutris library (pga.db + games/*.yml), read only
   - --filesystem=~/.local/share/lutris:ro
+  # A native Lutris's settings (system.yml, runners/, games/), read only:
+  # Diagnose reads what a game is set to run with. Nothing writes to Lutris.
+  - --filesystem=~/.config/lutris:ro
   - --filesystem=~/.var/app/net.lutris.Lutris:ro
   # Host tool detection and launch (gamescope, mangohud, protontricks) and
   # display enumeration (wlr-randr) run on the host via `flatpak-spawn --host`.
