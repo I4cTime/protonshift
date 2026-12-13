@@ -28,8 +28,9 @@ ProtonShift is a native desktop app: no HTTP server, no Electron, no remote
 attack surface by design. The security-relevant code paths are:
 
 - **Filesystem writes to game/tool config** (`MangoHud.conf`, `scb.conf`,
-  Heroic per-game JSON, Steam launch options, save backups, and the known-
-  fixes DB) - path and filename handling for these goes through
+  Heroic per-game JSON, Steam launch options, save backups, your own fixes,
+  and the snapshots Diagnose saves before a fix) - path and filename
+  handling for these goes through
   `protonshift/core/paths.py`, which rejects `..`/absolute/null-byte escapes
   and constrains writes to expected roots. A bypass here that lets untrusted
   input write or delete outside those roots is a security issue.

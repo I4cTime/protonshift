@@ -7,9 +7,11 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+HEROIC_FLATPAK_ID = "com.heroicgameslauncher.hgl"
+
 HEROIC_ROOTS = [
     Path.home() / ".config" / "heroic",
-    Path.home() / ".var" / "app" / "com.heroicgameslauncher.hgl" / "config" / "heroic",
+    Path.home() / ".var" / "app" / HEROIC_FLATPAK_ID / "config" / "heroic",
 ]
 
 
@@ -43,6 +45,16 @@ def resolve_heroic_root() -> Path | None:
 
 # Backwards compatibility alias for older imports.
 _resolve_heroic_root = resolve_heroic_root
+
+
+def is_flatpak_root(root: Path) -> bool:
+    """True when ``root`` is the config folder of the Flatpak build of Heroic."""
+    if HEROIC_FLATPAK_ID in root.parts:
+        return True
+    try:
+        return HEROIC_FLATPAK_ID in root.resolve().parts
+    except OSError:
+        return False
 
 
 def _load_json(path: Path) -> object:
@@ -95,7 +107,11 @@ def _title_map(path: Path) -> dict[str, str]:
 
 
 def _discover_amazon_games(heroic_root: Path) -> list[HeroicGame]:
-    """Amazon Games (Nile) installs: ``nile_config/nile/installed.json``."""
+    """Amazon Games (Nile) installs: ``nile_config/nile/installed.json``.
+
+    The record has no platform: Amazon Games only sells Windows games
+    (Heroic's common/types/nile.ts), so they keep the "windows" default.
+    """
     entries = _load_json(heroic_root / "nile_config" / "nile" / "installed.json")
     if not isinstance(entries, list):
         return []
@@ -175,6 +191,10 @@ def _discover_epic_games(heroic_root: Path) -> list[HeroicGame]:
         if not isinstance(info, dict) or app_id == "__timestamp":
             continue
         name = info.get("title", info.get("app_name", app_id))
+        # "Windows", "Win32", "Mac", "Android" or "iOS" (Heroic's
+        # common/types/legendary.ts). Heroic runs every Epic game through Wine
+        # on Linux, so none of them is native here.
+        platform = _platform(info.get("platform"))
         install_path = info.get("install_path")
         install = Path(install_path) if install_path else None
         prefix_path = None
@@ -197,6 +217,7 @@ def _discover_epic_games(heroic_root: Path) -> list[HeroicGame]:
                 store="epic",
                 install_path=install,
                 prefix_path=prefix_path,
+                platform=platform,
             )
         )
     return games
@@ -265,9 +286,12 @@ def _discover_gog_games(heroic_root: Path) -> list[HeroicGame]:
 
         raw_path = entry.get("install_path")
         install_path = Path(raw_path) if raw_path else None
+        # "windows", "osx" or "linux" (Heroic's GogInstallPlatform). Heroic
+        # runs a "linux" install without Wine.
+        platform = _platform(entry.get("platform"))
 
         prefix_path = None
-        if games_config.exists():
+        if games_config.exists() and platform != "linux":
             cfg_file = games_config / f"{app_id}.json"
             if cfg_file.exists():
                 try:
@@ -287,6 +311,7 @@ def _discover_gog_games(heroic_root: Path) -> list[HeroicGame]:
                 store="gog",
                 install_path=install_path,
                 prefix_path=prefix_path,
+                platform=platform,
             )
         )
     return games

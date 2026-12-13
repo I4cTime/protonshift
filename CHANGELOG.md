@@ -8,37 +8,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Diagnose** (Library, Per-game tools). One list of what is wrong with a
-  game, ranked as "Stops the game from starting", "Probably the cause",
-  "Worth trying", "For context" and "Checked and fine". It looks at the
-  game's launch options, its Proton build, its install folder, the end of its
-  Proton log, this PC (a working Vulkan driver, a 32-bit Vulkan driver, free
-  space on the drives holding the game and its prefix) and a pack of 26 rules
-  that ships with the app: 18 recognise a line in the Proton log, 6 look at
-  launch options, and 2 are tweaks for one game. Each finding shows the log
-  line or the setting it is based on, and a rule from the pack links to where
-  its knowledge comes from. A check that could not run says so instead of
-  reporting the PC as fine. With no Proton log, Diagnose offers to turn
-  logging on. It reads files and settings only and never starts the game.
-- **Fix this, and Undo.** "Fix this" shows the launch options and Proton
-  build before and after, then applies the change in one click. A snapshot is
-  saved first, and if that fails nothing is written. Undo puts back the last
-  fix, also after restarting the app, and asks before overwriting changes
-  made since. Diagnose warns when Steam is running, because Steam rewrites
-  its settings when it closes and a fix applied now can be lost, and when the
-  launch options editor has unsaved changes.
-- Diagnose works for Steam games and Non-Steam shortcuts. For a shortcut it
-  shows the findings and a "Copy new launch options" button but cannot apply
-  a fix, because ProtonShift cannot write Steam's shortcuts file. Heroic and
-  Lutris games are not covered yet, and the rule pack does not update by
+- **Diagnose** (Library). One list of what is wrong with a game, ranked as
+  "Stops the game from starting", "Probably the cause", "Worth trying", "For
+  context" and "Checked and fine", for Steam games, Non-Steam shortcuts,
+  Heroic games and Lutris games. For a Steam game or shortcut it looks at
+  the launch options, the Proton build, the install folder and the end of
+  the Proton log. For a Heroic game it looks at the game's Heroic settings
+  (the install folder, the Wine or Proton build, wrappers, and GameMode or
+  MangoHud switched on in Heroic while not installed, which stops Heroic
+  from starting the game) and at the game's last launch log, which Heroic
+  only keeps when "verbose logs" is on; Diagnose says so when it is off. For
+  a Lutris game it looks at the program, folder, Wine build, prefix and
+  command prefix as Lutris would use them, with the game's, the runner's and
+  the system settings merged. Every game also gets this PC's checks: a
+  working Vulkan driver, a 32-bit Vulkan driver, and free space on the drives
+  holding the game and its prefix. Steam and Heroic games are matched against
+  a pack of 26 rules that ships with the app: 18 recognise a line in the
+  game's log, 6 look at its launch settings, and 2 are tweaks for one game.
+  20 of the rules cover Heroic games too, and their instructions give the
+  Steam and the Heroic way. Each finding shows the log line or the setting
+  it is based on, and a rule from the pack links to where its knowledge comes
+  from. A check that could not run says so instead of reporting the PC as
+  fine. With no Proton log, Diagnose offers to turn logging on. It reads
+  files and settings only and never starts the game.
+- **Fix this, and Undo**, for Steam and Heroic games. "Fix this" shows each
+  setting the fix changes, before and after, then applies the change in one
+  click. For a Steam game that is the launch options or the Proton build; for
+  a Heroic game the environment variables, wrappers, launcher arguments or
+  the game's own Wine or Proton build, in the fields Heroic reads. Only the
+  settings a fix changes are written. A snapshot is saved first, and if that
+  fails nothing is written. Undo puts back the last fix, also after
+  restarting the app, and asks before overwriting changes made since.
+  Diagnose warns when Steam is running, because Steam rewrites its settings
+  when it closes and a fix applied now can be lost, when Heroic is open,
+  because Heroic can overwrite the change, and when the launch options editor
+  has unsaved changes.
+- For a Non-Steam shortcut Diagnose shows the findings and a "Copy new launch
+  options" button but cannot apply a fix, because ProtonShift cannot write
+  Steam's shortcuts file. ProtonShift never writes to Lutris: each finding
+  for a Lutris game says what to change in Lutris. Lutris keeps no log of a
+  game's last run, so Lutris games get no log findings, and a Lutris game run
+  by something other than Wine or native Linux (an emulator, for example) is
+  reported as not covered, never as fine. The rule pack does not update by
   itself yet; new rules arrive with app updates.
+- **Library health.** After the library loads, every game is checked in the
+  background, from its settings and logs only; nothing is started. A game
+  that will not start gets a red mark, one that is worth a look an amber
+  mark, and the Library tab shows how many games need attention. A "Needs
+  attention" filter, with the same count, shows only those games. A game is
+  never called fine on a check that could not run: it says why it was not
+  checked. A problem with this PC, such as no working Vulkan driver, is shown
+  once above the list, with a link to the System page, not on every game.
+  After a fix is applied, a game whose only problem came from its old log
+  shows "Not run since the last fix" until it has run again.
+- **Game readiness** on the System page: this PC's checks for games (a
+  working Vulkan driver, a 32-bit Vulkan driver), with what to do when one
+  fails.
 
 ### Changed
-- The game pane's "Launch check" and "Known fixes…" buttons are replaced by
-  the one "Diagnose" button. Every check Launch check made is now a finding in
-  Diagnose. "Proton log…" stays, and Diagnose has an "Open log" button.
+- The game pane starts with the game's status and the "Diagnose" button, for
+  every game; the settings below it sit under "Tune this game". Diagnose
+  replaces the "Launch check" and "Known fixes…" buttons, and every check
+  Launch check made is now a finding in Diagnose. "Proton log…" stays, and
+  Diagnose has an "Open log" button.
+- The navigation groups are now Fix (Library), Tune (Proton builds,
+  Gamescope, Environment, MangoHud, ScopeBuddy) and This PC (Displays,
+  Controllers, System). Left and Right walk the tabs in the order shown.
 - Your own fixes under `~/.config/protonshift/fixes/` still load. They show
-  in Diagnose under "Worth trying", marked "yours".
+  in Diagnose for Steam games under "Worth trying", marked "yours".
+- A rule in the pack names the launchers it applies to and can depend on
+  whether the game runs on Proton or Wine. The format is in
+  [docs/fix-pack.md](docs/fix-pack.md).
 
 ### Removed
 - **The 14 built-in known fixes**, because on checking, none was both
@@ -60,6 +100,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Valve build "gone". The picker now lists Steam's own names, including
   Proton 10, Proton 11 and Proton Hotfix. A game still set to an old name
   gets a finding in Diagnose with a one-click fix back to Steam's default.
+- **Heroic settings shown as off when they were on.** The Heroic settings
+  card showed a switch as off when the game had no setting of its own and
+  Heroic's global default turned it on. It now shows Heroic's default.
+- Native Linux games from GOG in Heroic were labelled as Windows games.
+- A Wine build picked in ProtonShift's Heroic card was written without its
+  wineserver, so Heroic did not count it as installed and used another build.
+  It now writes what Heroic writes, and Diagnose says when a game's build is
+  stored without one and asks you to choose it again in Heroic.
+- Lutris game settings are found by the file Lutris records for the game;
+  the old lookup could pick another game's file. Settings Lutris keeps in
+  `~/.config/lutris` are found too.
 
 ## [1.3.2] - 2026-10-13
 

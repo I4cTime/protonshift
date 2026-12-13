@@ -98,6 +98,47 @@ def test_heroic_corrupt_store_does_not_hide_others(heroic_root: Path) -> None:
     assert [g.app_id for g in heroic.discover_heroic_games()] == ["x1"]
 
 
+def test_heroic_gog_platform_from_installed_record(heroic_root: Path) -> None:
+    # gog_store/installed.json: "platform" is "windows", "osx" or "linux".
+    _write(heroic_root / "gog_store" / "installed.json", {"installed": [
+        {"appName": "100", "platform": "linux", "install_path": "/g/native", "is_dlc": False},
+        {"appName": "200", "platform": "windows", "install_path": "/g/win", "is_dlc": False},
+        {"appName": "300", "platform": "osx", "install_path": "/g/mac", "is_dlc": False},
+        {"appName": "400", "install_path": "/g/unknown", "is_dlc": False},
+        {"appName": "500", "platform": "amiga", "install_path": "/g/odd", "is_dlc": False},
+    ]})
+    _write(heroic_root / "GamesConfig" / "100.json", {"100": {"winePrefix": "/prefixes/default"}})
+    _write(heroic_root / "GamesConfig" / "200.json", {"200": {"winePrefix": "/prefixes/200"}})
+    games = {g.app_id: g for g in heroic.discover_heroic_games()}
+    assert games["100"].platform == "linux" and games["100"].is_native
+    assert games["100"].prefix_path is None  # a native game has no prefix
+    assert games["200"].platform == "windows" and games["200"].prefix_path == Path("/prefixes/200")
+    assert games["300"].platform == "mac" and not games["300"].is_native
+    assert games["400"].platform == "windows"  # no value: the default
+    assert games["500"].platform == "windows"  # a value we cannot read: the default
+
+
+def test_heroic_epic_platform_from_installed_record(heroic_root: Path) -> None:
+    # legendary's installed.json: "platform" is Windows, Win32, Mac, Android or iOS.
+    _write(heroic_root / "legendaryConfig" / "legendary" / "installed.json", {
+        "Win": {"title": "A", "install_path": "/g/a", "platform": "Windows"},
+        "W32": {"title": "B", "install_path": "/g/b", "platform": "Win32"},
+        "Mac": {"title": "C", "install_path": "/g/c", "platform": "Mac"},
+        "None": {"title": "D", "install_path": "/g/d"},
+    })
+    games = {g.app_id: g for g in heroic.discover_heroic_games()}
+    assert games["Win"].platform == "windows"
+    assert games["W32"].platform == "windows"
+    assert games["Mac"].platform == "mac"
+    assert games["None"].platform == "windows"
+    assert not any(g.is_native for g in games.values())  # Heroic runs every Epic game through Wine here
+
+
+def test_heroic_flatpak_root_is_recognised(tmp_path: Path) -> None:
+    assert heroic.is_flatpak_root(tmp_path / ".var" / "app" / heroic.HEROIC_FLATPAK_ID / "config" / "heroic")
+    assert not heroic.is_flatpak_root(tmp_path / ".config" / "heroic")
+
+
 # --- Lutris -----------------------------------------------------------------------
 
 
@@ -139,6 +180,147 @@ def test_lutris_old_database_without_runner_columns(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(lutris, "LUTRIS_ROOTS", [root])
     game = lutris.discover_lutris_games()[0]
     assert (game.app_id, game.runner, game.service) == ("old", "", "")
+    assert game.config_path is None  # no configpath column and no file named for the slug
+
+
+def _lutris_db(root: Path, rows: list[tuple], *, configpath: bool = True) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(root / "pga.db")
+    cols = "name TEXT, slug TEXT, directory TEXT, installed INTEGER, runner TEXT, service TEXT"
+    conn.execute(f"CREATE TABLE games ({cols}{', configpath TEXT' if configpath else ''})")
+    marks = ", ".join("?" * (7 if configpath else 6))
+    conn.executemany(f"INSERT INTO games VALUES ({marks})", rows)
+    conn.commit()
+    conn.close()
+
+
+@pytest.fixture
+def lutris_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """A native data folder and the config folder Lutris prefers for it."""
+    data, config = tmp_path / "share" / "lutris", tmp_path / "config" / "lutris"
+    monkeypatch.setattr(lutris, "LUTRIS_ROOTS", [data])
+    monkeypatch.setattr(lutris, "LUTRIS_CONFIG_DIRS", {data: config})
+    monkeypatch.setattr(lutris, "FLATPAK_ROOTS", set())
+    return data, config
+
+
+def test_lutris_config_dir_follows_lutris(lutris_roots: tuple[Path, Path]) -> None:
+    data, config = lutris_roots
+    _lutris_db(data, [("Game", "game", "", 1, "wine", None, "game-1700000000")])
+    # no config folder: Lutris uses the data folder
+    game = lutris.discover_lutris_games()[0]
+    assert game.install is not None and game.install.config_dir == data
+    assert game.config_path == data / "games" / "game-1700000000.yml"
+    # once ~/.config/lutris exists, it is the config folder
+    config.mkdir(parents=True)
+    game = lutris.discover_lutris_games()[0]
+    assert game.install is not None and game.install.config_dir == config
+    assert game.config_path == config / "games" / "game-1700000000.yml"
+    assert not game.is_flatpak
+
+
+def test_lutris_configpath_picks_the_file(lutris_roots: tuple[Path, Path], tmp_path: Path) -> None:
+    data, _ = lutris_roots
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    games = data / "games"
+    games.mkdir(parents=True)
+    (games / "game-1700000000.yml").write_text(f"game:\n  prefix: {prefix}\n", encoding="utf-8")
+    # an older file for the same slug, which a slug match could have picked
+    (games / "game-1600000000.yml").write_text("game:\n  prefix: /elsewhere\n", encoding="utf-8")
+    _lutris_db(data, [
+        ("Game", "game", str(tmp_path), 1, "wine", "gog", "game-1700000000"),
+        ("Gone", "gone", str(tmp_path / "moved"), 1, "wine", None, "gone-1"),
+        ("Odd", "odd", "", 1, "wine", None, "../escape"),
+    ])
+    games_found = {g.app_id: g for g in lutris.discover_lutris_games()}
+    game = games_found["game"]
+    assert game.config_path == games / "game-1700000000.yml"
+    assert game.prefix_path == prefix
+    assert (game.install_path, game.directory) == (tmp_path, str(tmp_path))
+    gone = games_found["gone"]
+    assert gone.config_path == games / "gone-1.yml" and not gone.config_path.exists()
+    # a folder that is gone keeps its raw path for Diagnose; install_path still means "exists"
+    assert (gone.install_path, gone.directory, gone.prefix_path) == (None, str(tmp_path / "moved"), None)
+    assert games_found["odd"].config_path is None  # a configpath that would leave games/
+
+
+def test_lutris_slug_fallback_needs_one_match(lutris_roots: tuple[Path, Path]) -> None:
+    data, _ = lutris_roots
+    games = data / "games"
+    games.mkdir(parents=True)
+    (games / "one-1700000000.yml").write_text("game:\n  exe: a\n", encoding="utf-8")
+    (games / "two-1.yml").write_text("", encoding="utf-8")
+    (games / "two-2.yml").write_text("", encoding="utf-8")
+    (games / "one-more-3.yml").write_text("", encoding="utf-8")  # another game's slug, not a match
+    _lutris_db(data, [("One", "one", "", 1, "wine", None, ""), ("Two", "two", "", 1, "wine", None, None)])
+    found = {g.app_id: g.config_path for g in lutris.discover_lutris_games()}
+    assert found == {"one": games / "one-1700000000.yml", "two": None}
+
+
+def test_lutris_prefix_outside_the_reader_falls_back(lutris_roots: tuple[Path, Path], tmp_path: Path,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    data, _ = lutris_roots
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "pfx").mkdir()
+    games = data / "games"
+    games.mkdir(parents=True)
+    (games / "a-1.yml").write_text("game:\n  prefix: ~/pfx\n", encoding="utf-8")
+    # an anchor puts the file outside what the reader takes; the prefix tools still find the prefix
+    (games / "b-1.yml").write_text(f"game: &g\n  prefix: {tmp_path / 'pfx'}\n", encoding="utf-8")
+    _lutris_db(data, [("A", "a", "", 1, "wine", None, "a-1"), ("B", "b", "", 1, "wine", None, "b-1")])
+    found = {g.app_id: g.prefix_path for g in lutris.discover_lutris_games()}
+    assert found == {"a": tmp_path / "pfx", "b": tmp_path / "pfx"}
+
+
+def test_lutris_flatpak_and_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    native = tmp_path / "share" / "lutris"
+    flatpak = tmp_path / "var" / "data" / "lutris"
+    flatpak_config = tmp_path / "var" / "config" / "lutris"
+    flatpak_config.mkdir(parents=True)
+    (flatpak_config / "lutris.conf").write_text(
+        "[lutris]\nrunner_dir = /custom/runners\nauto_update_runtime = False\numu_path = /my/umu\n",
+        encoding="utf-8")
+    _lutris_db(flatpak, [("Game", "game", "", 1, "linux", None, "game-1")])
+    monkeypatch.setattr(lutris, "LUTRIS_ROOTS", [native, flatpak])  # no native database: the Flatpak one is used
+    monkeypatch.setattr(lutris, "LUTRIS_CONFIG_DIRS", {flatpak: flatpak_config})
+    monkeypatch.setattr(lutris, "FLATPAK_ROOTS", {flatpak})
+    game = lutris.discover_lutris_games()[0]
+    assert game.is_flatpak and game.install is not None
+    install = game.install
+    assert install.config_dir == flatpak_config
+    assert install.wine_dir == Path("/custom/runners/wine")
+    assert install.runtime_dir == flatpak / "runtime"
+    assert not install.runtime_updates
+    # a Flatpak Lutris's own /usr is in its sandbox: only the custom path and the runtime folder count
+    assert install.umu_candidates() == [Path("/my/umu/umu-run"), Path("/my/umu/umu_run.py"),
+                                        flatpak / "runtime" / "umu" / "umu-run",
+                                        flatpak / "runtime" / "umu" / "umu_run.py"]
+
+
+def test_lutris_proton_search_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    steam = tmp_path / "steam"
+    (steam / "steamapps").mkdir(parents=True)
+    (steam / "compatibilitytools.d").mkdir()
+    (steam / "config").mkdir()
+    library = tmp_path / "library"
+    (library / "steamapps").mkdir(parents=True)
+    unmounted = tmp_path / "unmounted"
+    (unmounted / "steamapps").mkdir(parents=True)
+    (steam / "config" / "libraryfolders.vdf").write_text(vdf.dumps({"libraryfolders": {
+        "0": {"path": str(steam)},
+        "1": {"path": str(library)},
+        "2": {"path": str(unmounted), "mounted": "0"},
+    }}), encoding="utf-8")
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    monkeypatch.setenv("STEAM_EXTRA_COMPAT_TOOLS_PATHS", f"{extra}:{tmp_path / 'absent'}")
+    monkeypatch.setattr(lutris, "STEAM_DATA_DIRS", (str(tmp_path / "nosteam"), str(steam)))
+    assert lutris.proton_search_dirs() == [
+        extra, steam / "steamapps", steam / "compatibilitytools.d", library / "steamapps",
+    ]
+    (steam / "config" / "libraryfolders.vdf").write_text('"libraryfolders"\n{\n"0" {', encoding="utf-8")
+    assert lutris.proton_search_dirs() is None  # a library list that can't be read: can't call a build gone
 
 
 # --- Steam non-Steam shortcuts ------------------------------------------------------
@@ -212,3 +394,16 @@ def test_host_display_path_leaves_other_paths_alone() -> None:
     assert host_display_path("/home/u/.steam/root/compatibilitytools.d/GE") == "/home/u/.steam/root/compatibilitytools.d/GE"
     assert host_display_path("/run/hostile/x") == "/run/hostile/x"
     assert host_display_path("/run/host") == "/"
+
+
+# --- Lutris folders inside ProtonShift's own Flatpak ---------------------------------
+
+
+def test_lutris_xdg_variables_count_only_outside_our_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Inside our Flatpak these point at ProtonShift's own ~/.var/app folders, not at the user's Lutris.
+    default = tmp_path / "default"
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "ours"))
+    monkeypatch.setattr(lutris, "in_flatpak", lambda: False)
+    assert lutris._xdg("XDG_DATA_HOME", default) == tmp_path / "ours"
+    monkeypatch.setattr(lutris, "in_flatpak", lambda: True)
+    assert lutris._xdg("XDG_DATA_HOME", default) == default

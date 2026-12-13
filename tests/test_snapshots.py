@@ -235,3 +235,120 @@ def test_symlink_to_another_game_is_refused() -> None:
 def test_no_long_dashes_in_source() -> None:
     source = Path(snap.__file__).read_text(encoding="utf-8")
     assert chr(0x2014) not in source and chr(0x2013) not in source
+
+
+# --------------------------------------------------------------------------- #
+# Heroic games: their own folder, ids that are not decimal
+# --------------------------------------------------------------------------- #
+
+HeroicState = snap.HeroicState
+HeroicWine = snap.HeroicWine
+
+H_BEFORE = HeroicState(env=(("DXVK_HUD", "fps"),), wrappers=(("gamemoderun", ""),), launcher_args="-x",
+                       wine=HeroicWine("GE-Proton9-20", "/b/proton", "proton"))
+H_AFTER = HeroicState(env=(), wrappers=(), launcher_args="-x", wine=None)
+
+
+def heroic_file(app_id: str) -> Path:
+    return snap.heroic_snapshot_dir() / f"{app_id}.json"
+
+
+@pytest.mark.parametrize("app_id", ["Fancy", "1207658924", "amzn1.adg.product.0b5bd9a2-1e4f-4d9a-9c1e-2f3a4b5c6d7e",
+                                    "a" * 128, "my_game-2.0"])
+def test_heroic_round_trip(app_id: str) -> None:
+    s = snap.record_heroic(app_id, "Removed GameMode", "heroic-wrapper", H_BEFORE, H_AFTER)
+    assert s.before == H_BEFORE and s.after == H_AFTER and s.app_id == app_id
+    assert snap.heroic_history(app_id) == [s] and snap.heroic_latest(app_id) == s
+    assert heroic_file(app_id).parent == snap.snapshot_dir() / "heroic"
+    data = json.loads(heroic_file(app_id).read_text())
+    assert data["format"] == "protonshift-heroic-snapshots" and data["version"] == 1
+    assert data["entries"][0]["after"]["wine"] is None
+    assert snap.drop_heroic(app_id, s.id) and snap.heroic_latest(app_id) is None
+
+
+def test_heroic_and_steam_stores_are_apart() -> None:
+    steam = snap.record("570", "steam", "f", BEFORE, AFTER)
+    heroic = snap.record_heroic("570", "heroic", "f", H_BEFORE, H_AFTER)
+    assert snap.history("570") == [steam] and snap.heroic_history("570") == [heroic]
+    # The Steam file keeps its name and shape.
+    assert json.loads(file_for("570").read_text())["format"] == "protonshift-snapshots"
+
+
+def test_heroic_cap_keeps_newest() -> None:
+    for i in range(snap.MAX_PER_GAME + 3):
+        snap.record_heroic("Fancy", f"fix {i}", "f", H_BEFORE, H_AFTER)
+    got = snap.heroic_history("Fancy")
+    assert len(got) == snap.MAX_PER_GAME and got[0].label == f"fix {snap.MAX_PER_GAME + 2}"
+
+
+HEROIC_BAD_IDS = ["..", ".", "a/b", "../x", ".hidden", "", "a" * 129, "a\x00b", "-lead", "_lead", "a b",
+                  "a\nb", "/etc/passwd", "a\\b"]
+
+
+@pytest.mark.parametrize("bad", HEROIC_BAD_IDS)
+def test_heroic_bad_ids_are_refused(bad: str, home: Path) -> None:
+    assert not snap.heroic_id_ok(bad)
+    with pytest.raises(ValueError):
+        snap.record_heroic(bad, "l", "f", H_BEFORE, H_AFTER)
+    assert snap.heroic_history(bad) == [] and snap.heroic_latest(bad) is None
+    assert snap.drop_heroic(bad, "x") is False
+    assert not snap.heroic_snapshot_dir().exists()
+
+
+@pytest.mark.parametrize("bad", ["a\nb", "a\rb", "a\x00b", "a\x1bb", "a b"])
+@pytest.mark.parametrize("where", ["label", "env", "wrapper", "args", "wine"])
+def test_heroic_record_rejects_control_characters(bad: str, where: str) -> None:
+    label, before = "ok", H_BEFORE
+    if where == "label":
+        label = bad
+    elif where == "env":
+        before = HeroicState((("A", bad),), (), "", None)
+    elif where == "wrapper":
+        before = HeroicState((), ((bad, ""),), "", None)
+    elif where == "args":
+        before = HeroicState((), (), bad, None)
+    else:
+        before = HeroicState((), (), "", HeroicWine("GE", bad, "proton"))
+    with pytest.raises(ValueError):
+        snap.record_heroic("Fancy", label, "f", before, H_AFTER)
+    assert not heroic_file("Fancy").exists()
+
+
+def test_heroic_malformed_entries_are_dropped() -> None:
+    good = snap.record_heroic("Fancy", "good", "f", H_BEFORE, H_AFTER)
+    path = heroic_file("Fancy")
+    data = json.loads(path.read_text())
+    entry = data["entries"][0]
+    data["entries"] = [
+        "not a dict",
+        {**entry, "app_id": "Other"},
+        {**entry, "label": "a\x07b"},
+        {**entry, "before": {**entry["before"], "env": [["A", "x\ny"]]}},
+        {**entry, "before": {**entry["before"], "env": [["A"]]}},
+        {**entry, "after": {**entry["after"], "wine": {"name": "x"}}},
+        {**entry, "after": {**entry["after"], "launcher_args": 5}},
+        entry,
+    ]
+    path.write_text(json.dumps(data))
+    assert snap.heroic_history("Fancy") == [good]
+
+
+def test_heroic_corrupt_file_is_set_aside() -> None:
+    path = heroic_file("Fancy")
+    path.parent.mkdir(parents=True)
+    path.write_text("{ not json")
+    assert snap.heroic_history("Fancy") == []
+    s = snap.record_heroic("Fancy", "after damage", "f", H_BEFORE, H_AFTER)
+    assert snap.heroic_history("Fancy") == [s]
+    assert [p.read_text() for p in path.parent.glob("Fancy.json.corrupt-*")] == ["{ not json"]
+
+
+def test_heroic_symlink_out_of_the_folder_is_refused(home: Path) -> None:
+    outside = home / "outside.json"
+    outside.write_text("precious")
+    folder = snap.heroic_snapshot_dir()
+    folder.mkdir(parents=True)
+    (folder / "Fancy.json").symlink_to(outside)
+    with pytest.raises(ValueError):
+        snap.record_heroic("Fancy", "l", "f", H_BEFORE, H_AFTER)
+    assert outside.read_text() == "precious"

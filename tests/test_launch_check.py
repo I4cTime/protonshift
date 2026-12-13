@@ -267,3 +267,45 @@ def test_old_protonshift_build_name_is_explained_not_called_uninstalled(tmp_path
     removed = next(f for f in run(tmp_path, compat_tool="GE-Proton9-1", available_tools=[""])
                    if f["id"] == "proton-gone")
     assert "no longer installed" in removed["detail"]
+
+
+# --- Non-Steam shortcuts: the Start In folder ---------------------------------------
+
+
+def test_shortcut_without_a_start_in_folder_is_could_not_check(tmp_path: Path) -> None:
+    found = by_id(run(tmp_path, install_path=None, shortcut=True))
+    assert found["install-unchecked"]["level"] == "info"
+    assert found["install-unchecked"]["title"].startswith("Could not check")
+    assert "error" not in levels(list(found.values()))
+    assert "install-missing" not in found
+
+
+def test_shortcut_folder_the_machine_cannot_see_is_could_not_check(tmp_path: Path) -> None:
+    found = by_id(run(tmp_path, shortcut=True, path_state=lambda _p: None))
+    assert found["install-unchecked"]["level"] == "info" and "install-ok" not in found
+
+
+def test_shortcut_folder_that_is_set_and_gone_is_an_error_about_the_shortcut(tmp_path: Path) -> None:
+    found = by_id(run(tmp_path, install_path=tmp_path / "gone", shortcut=True, path_state=lambda _p: False))
+    f = found["install-missing"]
+    assert f["level"] == "error" and "Start In" in f["title"]
+    assert "verify" not in f["fix"].lower() and "Start In" in f["fix"]
+
+
+def test_shortcut_folder_is_tested_through_path_state(tmp_path: Path) -> None:
+    seen: list[Path] = []
+
+    def state(path: Path) -> bool:
+        seen.append(path)
+        return True
+
+    # The folder is not on this disk: only path_state says it is there.
+    found = by_id(run(tmp_path, install_path=tmp_path / "elsewhere", shortcut=True, path_state=state))
+    assert found["install-ok"]["level"] == "ok" and seen == [tmp_path / "elsewhere"]
+
+
+@pytest.mark.parametrize("folder", [None, "gone"])
+def test_steam_games_keep_the_missing_folder_error(tmp_path: Path, folder: str | None) -> None:
+    found = by_id(run(tmp_path, install_path=tmp_path / folder if folder else None))
+    assert found["install-missing"]["level"] == "error"
+    assert "verify the game files" in found["install-missing"]["fix"]

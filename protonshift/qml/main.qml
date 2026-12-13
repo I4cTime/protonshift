@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Effects
@@ -30,19 +32,39 @@ ApplicationWindow {
     // Page indices are the StackLayout order below. Settings (9) is about the
     // app itself, so it sits in the header instead of among the pages.
     readonly property int settingsPage: 9
-    // The nav groups pages by what they act on, so ten destinations read as
-    // four kinds of thing instead of one long row.
+    readonly property int systemPage: 7
+    // The nav groups pages by what the user came to do: fix a game, tune how
+    // games run, or look at this computer. The shown order is not the page
+    // index order (Controllers comes before System), so the keyboard walks
+    // `navOrder`, which is read off the groups, never the indices.
     readonly property var navGroups: [
-        { title: "Games", pages: [{ name: "Library", index: 0 }] },
-        { title: "Tools", pages: [{ name: "Proton builds", index: 1 }, { name: "Gamescope", index: 2 }] },
-        { title: "All games", pages: [{ name: "Environment", index: 3 }, { name: "MangoHud", index: 4 },
-                                      { name: "ScopeBuddy", index: 5 }] },
-        { title: "This PC", pages: [{ name: "Displays", index: 6 }, { name: "System", index: 7 },
-                                    { name: "Controllers", index: 8 }] }
+        { title: "Fix", pages: [{ name: "Library", index: 0 }] },
+        { title: "Tune", pages: [{ name: "Proton builds", index: 1 }, { name: "Gamescope", index: 2 },
+                                 { name: "Environment", index: 3 }, { name: "MangoHud", index: 4 },
+                                 { name: "ScopeBuddy", index: 5 }] },
+        { title: "This PC", pages: [{ name: "Displays", index: 6 }, { name: "Controllers", index: 8 },
+                                    { name: "System", index: 7 }] }
     ]
-    readonly property int navCount: 9
+    readonly property var navOrder: {
+        var out = []
+        for (var g = 0; g < window.navGroups.length; g++)
+            for (var p = 0; p < window.navGroups[g].pages.length; p++)
+                out.push(window.navGroups[g].pages[p].index)
+        return out
+    }
     // tab items by page index, for Left/Right across groups
     property var tabItems: ({})
+    // move keyboard focus to the tab `step` places from page `index` in the shown order
+    function focusTab(index, step) {
+        var n = window.navOrder.length
+        var at = window.navOrder.indexOf(index)
+        var next = window.navOrder[((at < 0 ? 0 : at) + step + n) % n]
+        window.tabItems[next].forceActiveFocus(step < 0 ? Qt.BacktabFocusReason : Qt.TabFocusReason)
+    }
+
+    // library health (HealthController); the Library tab shows how many games need attention
+    readonly property var healthCtl: health
+    readonly property int attentionCount: window.healthCtl ? window.healthCtl.attentionCount : 0
 
     ColumnLayout {
         anchors.fill: parent
@@ -162,7 +184,9 @@ ApplicationWindow {
                                 id: tab
                                 required property var modelData
                                 readonly property int pageIndex: modelData.index
-                                implicitWidth: tabLbl.implicitWidth + 2 * Theme.space
+                                // the Library tab carries the count of games that need attention
+                                readonly property int badge: tab.pageIndex === 0 ? window.attentionCount : 0
+                                implicitWidth: tabRow.implicitWidth + 2 * Theme.space
                                 implicitHeight: 32
                                 radius: Theme.radiusSm
                                 property bool active: window.currentPage === pageIndex
@@ -179,14 +203,16 @@ ApplicationWindow {
                                                   || (window.currentPage === window.settingsPage && pageIndex === 0)
                                 Accessible.role: Accessible.PageTab
                                 Accessible.name: tab.modelData.name
+                                Accessible.description: tab.badge > 0
+                                                        ? tab.badge + (tab.badge === 1 ? " game needs" : " games need") + " attention"
+                                                        : ""
                                 Accessible.focusable: true
                                 Keys.onPressed: (event) => {
-                                    var n = window.navCount
                                     if (event.key === Qt.Key_Left) {
-                                        window.tabItems[(tab.pageIndex + n - 1) % n].forceActiveFocus(Qt.BacktabFocusReason)
+                                        window.focusTab(tab.pageIndex, -1)
                                         event.accepted = true
                                     } else if (event.key === Qt.Key_Right) {
-                                        window.tabItems[(tab.pageIndex + 1) % n].forceActiveFocus(Qt.TabFocusReason)
+                                        window.focusTab(tab.pageIndex, 1)
                                         event.accepted = true
                                     } else if (event.key === Qt.Key_Space || event.key === Qt.Key_Return
                                                || event.key === Qt.Key_Enter) {
@@ -197,14 +223,37 @@ ApplicationWindow {
 
                                 HoverHandler { id: tabHover }
                                 TapHandler { onTapped: window.currentPage = tab.pageIndex }
-                                Text {
-                                    id: tabLbl
+                                Row {
+                                    id: tabRow
                                     anchors.centerIn: parent
-                                    text: tab.modelData.name
-                                    color: tab.active ? Theme.text : Theme.muted
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fsSmall
-                                    font.weight: tab.active ? Font.DemiBold : Font.Normal
+                                    spacing: Theme.spaceXs
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: tab.modelData.name
+                                        color: tab.active ? Theme.text : Theme.muted
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fsSmall
+                                        font.weight: tab.active ? Font.DemiBold : Font.Normal
+                                    }
+                                    Rectangle {
+                                        visible: tab.badge > 0
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        implicitWidth: Math.max(18, badgeLbl.implicitWidth + 10)
+                                        implicitHeight: 18
+                                        radius: 9
+                                        color: Theme.dangerTint
+                                        border.width: 1
+                                        border.color: Theme.danger
+                                        Text {
+                                            id: badgeLbl
+                                            anchors.centerIn: parent
+                                            text: tab.badge
+                                            color: Theme.danger
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: 10
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -227,7 +276,10 @@ ApplicationWindow {
                 property bool loadedOnce: false
                 active: loadedOnce || window.currentPage === 0
                 onLoaded: Qt.callLater(() => loadedOnce = true)
-                sourceComponent: GamesPage {}
+                sourceComponent: GamesPage {
+                    healthCtl: window.healthCtl
+                    onSystemPageRequested: window.currentPage = window.systemPage
+                }
             }
             Loader {
                 Layout.fillWidth: true; Layout.fillHeight: true
@@ -276,7 +328,9 @@ ApplicationWindow {
                 property bool loadedOnce: false
                 active: loadedOnce || window.currentPage === 7
                 onLoaded: Qt.callLater(() => loadedOnce = true)
-                sourceComponent: SystemPage {}
+                sourceComponent: SystemPage {
+                    healthCtl: window.healthCtl
+                }
             }
             Loader {
                 Layout.fillWidth: true; Layout.fillHeight: true

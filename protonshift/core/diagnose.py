@@ -7,9 +7,16 @@ and the system checks (the machine under every game). Each becomes a
 there is some, and the actions of a one-click fix where one is known.
 
 Everything down to :func:`to_row` is pure and works on a :class:`Facts`, so
-tests never need Steam or a display. :func:`collect` is the one function that
-reads the disk; the controller calls it on a worker thread. It reads only, and
-never starts the game.
+tests never need Steam or a display. The disk is read below that, in two
+steps: :func:`gather_machine` reads what every game shares once (Steam's two
+config files for all games, the GPU, the Vulkan checks, which launchers are
+running), and :func:`collect_game` diagnoses one :class:`GameRef` on top of
+it, from any launcher: a Steam game, a Non-Steam shortcut, a Heroic game or a
+Lutris game. :func:`collect` is the older Steam-only entry point and
+delegates. All of them read only, and never start a game.
+
+After ``gather_machine``, checking one game starts no process and parses no
+Steam VDF file, so ``core/health.py`` can check a whole library cheaply.
 
 Diagnose prefers a missed finding to a false one: a fact that could not be
 found out never satisfies a rule's condition (``docs/fix-pack.md``).
@@ -19,21 +26,40 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
-from . import compat_tool, fix_pack, gpu, host, launch_check, proton_log, steam, system_checks, tool_check
+from . import (
+    compat_tool,
+    fix_apply,
+    fix_pack,
+    gpu,
+    heroic,
+    heroic_check,
+    heroic_config,
+    heroic_log,
+    host,
+    launch_check,
+    lutris,
+    lutris_check,
+    lutris_config,
+    proton_log,
+    snapshots,
+    steam,
+    system_checks,
+    tool_check,
+    vdf_config,
+)
 from .compat_tool import is_steam_runtime
 from .display import _is_wayland
-from .fix_apply import read_state
 from .fix_pack import Action, Rule, When, match_log
 from .gpu import GPUInfo
-from .launch_merge import prefix_commands, prefix_env, split_line
-from .snapshots import GameState
+from .launch_merge import KNOWN_COMMANDS, prefix_commands, prefix_env, split_line
+from .lutris import LutrisGame
+from .snapshots import GameState, HeroicState
 from .system_checks import Check
-from .vdf_config import read_launch_options
 
 SEVERITY_ORDER = ("blocking", "likely", "advice", "context", "ok")
 
@@ -50,11 +76,11 @@ T = TypeVar("T")
 @dataclass(frozen=True)
 class Facts:
     app_id: str
-    steam_app: bool  # False for a Non-Steam shortcut
+    steam_app: bool  # False for a Non-Steam shortcut (and for any game of another launcher)
     native: bool  # a native Linux game: no Proton involved
-    launch_options: str
-    launch_options_readable: bool
-    compat_tool: str  # "" = Steam's default
+    launch_options: str  # Steam only; "" for other launchers
+    launch_options_readable: bool  # Steam: the launch options; Heroic: its settings file
+    compat_tool: str  # "" = Steam's default; Heroic: the name of the build the game runs with
     proton_family: str  # "valve" | "ge" | "cachyos" | "other" | "" (unknown)
     proton_major: int | None
     gpu_vendors: frozenset[str]  # subset of {"nvidia","amd","intel"}; empty = unknown
@@ -62,6 +88,17 @@ class Facts:
     log_lines: tuple[str, ...] | None  # None = no log file
     log_modified: str  # "" when no log
     log_path: str = ""  # the log file as the user knows the path; "" when none
+    # The launcher whose rules apply: "steam" (Non-Steam shortcuts too), "heroic" or "lutris".
+    launcher: str = "steam"
+    # "proton" | "wine" | "" (unknown). For Steam it is worked out (see _runner); set for Heroic.
+    runner: str = ""
+    # Heroic: the wrapper programs as written, and the environment list.
+    wrappers: tuple[str, ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
+    # Heroic: whether its verbose logs setting is on; None for Steam (read off the launch options).
+    log_enabled: bool | None = None
+    # Heroic: the log is there but could not be read (often ProtonShift's own Flatpak).
+    log_unreadable: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,6 +112,11 @@ class Finding:
     source: str  # URL, "" when none
     origin: str  # "check" | "log" | "system" | "pack" | "user"
     actions: tuple[Action, ...]
+    # About this computer, not the game (the Vulkan checks). A health scan of
+    # the library does not count these against each game.
+    about_pc: bool = False
+    # Rests on the game's log, so it may be out of date once a fix was applied.
+    from_log: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -105,6 +147,23 @@ def _valve_major(digits: str) -> int | None:
     if len(digits) == 2 and digits[0] in "12":
         return int(digits)
     return None
+
+
+def heroic_proton_facts(build_name: str) -> tuple[str, int | None]:
+    """``(family, major)`` of a Proton build Heroic names; unknown when the name does not tell.
+
+    Heroic shows a Proton build found in Steam's folders as ``Proton - <name>``,
+    so that part is dropped before :func:`proton_build` reads the name. Heroic's
+    names are display names, not Steam's internal ones, so "other" (a name
+    :func:`proton_build` does not know) is read as unknown, never as a family.
+    """
+    name = (build_name or "").strip()
+    if name.startswith("Proton - "):
+        name = name[len("Proton - "):].strip()
+    family, major = proton_build(name)
+    if family in ("", "other"):
+        return "", None
+    return family, major
 
 
 def steam_provides(tool_name: str) -> bool:
@@ -259,9 +318,46 @@ def _uses_proton(when: When) -> bool:
     return bool(when.proton_family) or when.proton_major_min is not None or when.proton_major_max is not None
 
 
+def _runner(facts: Facts) -> str:
+    """``"proton"``, ``"wine"`` or ``""`` (unknown) for ``when.runner``.
+
+    A Steam game that is not native runs through Proton, unless a Steam
+    Linux Runtime is forced for it. A Non-Steam shortcut runs through Proton
+    only when a build is forced for it; without one Steam starts it as it is.
+    """
+    if facts.runner:
+        return facts.runner
+    if facts.launcher != "steam" or facts.native or is_steam_runtime(facts.compat_tool):
+        return ""
+    if facts.steam_app or facts.compat_tool:
+        return "proton"
+    return ""
+
+
+def _words_and_keys(facts: Facts) -> tuple[set[str], set[str]] | None:
+    """The command names and variable names a game is started with; None when not known.
+
+    Steam: the words before ``%command%`` in the launch options. Heroic: the
+    command names of the wrapper list and the names in the environment list.
+    """
+    if facts.launcher == "heroic":
+        if not facts.launch_options_readable:
+            return None
+        words = {_basename(exe.strip()) for exe in facts.wrappers if exe.strip()}
+        return words, {key for key, _ in facts.env}
+    if facts.launcher != "steam":
+        return None
+    prefix = _prefix(facts)
+    if prefix is None:
+        return None
+    return {_basename(w) for w in prefix_commands(prefix)}, {w.split("=", 1)[0] for w in prefix_env(prefix)}
+
+
 def when_holds(when: When, facts: Facts) -> bool:
     """True when every condition set in ``when`` holds; an unset one holds, an unknown fact never does."""
     if when.gpu_vendor and not facts.gpu_vendors & set(when.gpu_vendor):
+        return False
+    if when.runner and _runner(facts) not in when.runner:
         return False
     if when.session and facts.session not in when.session:
         return False
@@ -273,11 +369,10 @@ def when_holds(when: When, facts: Facts) -> bool:
     if when.proton_major_max is not None and (major is None or major > when.proton_major_max):
         return False
     if when.launch_has or when.env_set or when.env_unset:
-        prefix = _prefix(facts)
-        if prefix is None:
+        known = _words_and_keys(facts)
+        if known is None:
             return False
-        words = {_basename(w) for w in prefix_commands(prefix)}
-        keys = {w.split("=", 1)[0] for w in prefix_env(prefix)}
+        words, keys = known
         if not all(word in words for word in when.launch_has):
             return False
         if not all(key in keys for key in when.env_set):
@@ -289,6 +384,12 @@ def when_holds(when: When, facts: Facts) -> bool:
 
 def _setting_evidence(when: When, facts: Facts) -> str:
     """The setting that satisfied a rule that matched without a log line."""
+    if facts.launcher == "heroic":
+        shown = [exe.strip() for exe in facts.wrappers if _basename(exe.strip()) in when.launch_has]
+        shown += [f"{k}={v}" for k, v in facts.env if k in when.env_set]
+        if shown:
+            return "  ".join(dict.fromkeys(shown))
+        return facts.compat_tool if _uses_proton(when) or when.runner else ""
     prefix = _prefix(facts) or []
     shown = [w for w in prefix_commands(prefix) if _basename(w) in when.launch_has]
     shown += [w for w in prefix_env(prefix) if w.split("=", 1)[0] in when.env_set]
@@ -301,6 +402,9 @@ def _setting_evidence(when: When, facts: Facts) -> str:
 
 def rule_finding(rule: Rule, facts: Facts) -> Finding | None:
     """The finding ``rule`` gives for ``facts``, or None when any part of its match fails."""
+    # Only a launcher someone checked the rule for (docs/fix-pack.md, launchers).
+    if facts.launcher not in rule.launchers:
+        return None
     if rule.app_ids and facts.app_id not in rule.app_ids:
         return None
     if facts.native and (rule.log or _uses_proton(rule.when)):
@@ -328,6 +432,7 @@ def rule_finding(rule: Rule, facts: Facts) -> Finding | None:
         source=rule.source,
         origin=origin,
         actions=tuple(rule.actions),
+        from_log=bool(rule.log),
     )
 
 
@@ -338,6 +443,8 @@ def rule_finding(rule: Rule, facts: Facts) -> Finding | None:
 def _check_evidence(actions: Sequence[Action], facts: Facts) -> str:
     kinds = {a.type for a in actions}
     if kinds & _LAUNCH_ACTIONS:
+        if facts.launcher == "heroic":
+            return "  ".join(exe.strip() for exe in facts.wrappers if exe.strip())
         return facts.launch_options
     if "default_proton" in kinds:
         return facts.compat_tool
@@ -366,14 +473,64 @@ def _launch_rows(launch_findings: Sequence[dict[str, Any]], facts: Facts) -> lis
 
 
 def _context(
-    fid: str, title: str, cause: str, evidence: str = "", actions: tuple[Action, ...] = (),
+    fid: str, title: str, cause: str, evidence: str = "", actions: tuple[Action, ...] = (), *,
+    from_log: bool = False,
 ) -> Finding:
-    return Finding(fid, "context", title, cause, evidence, "", "", "log", actions)
+    return Finding(fid, "context", title, cause, evidence, "", "", "log", actions, from_log=from_log)
+
+
+def _unrecognised_rows(facts: Facts, rule_matched_log: bool) -> list[Finding]:
+    if rule_matched_log or not facts.log_lines:
+        return []
+    problems = [line.strip() for line in facts.log_lines if proton_log.is_problem_line(line)]
+    if not problems:
+        return []
+    count = len(problems)
+    if count == 1:
+        title = "1 line in the log looks like a problem ProtonShift does not recognise"
+    else:
+        title = f"{count} lines in the log look like problems ProtonShift does not recognise"
+    return [_context(
+        "log-unrecognised", title,
+        "They may still explain the trouble. Read them in the log, or search the web for them "
+        "together with the game's name.",
+        evidence=problems[0][:_MAX_EVIDENCE], from_log=True,
+    )]
+
+
+def _heroic_log_rows(facts: Facts, rule_matched_log: bool) -> list[Finding]:
+    if facts.log_unreadable:
+        return [_context(
+            "log-unreadable", "Could not read Heroic's log for this game",
+            "Heroic keeps a log of the game's last start, but ProtonShift could not open it (when ProtonShift "
+            "runs as a Flatpak it may not be allowed to see that folder), so only the settings were checked.",
+            evidence=facts.log_path,
+        )]
+    if facts.log_lines is None:
+        if facts.log_enabled is False:
+            return []  # the launch check already says verbose logs are off
+        return [_context(
+            "log-waiting", "There is no Heroic log for this game yet",
+            "Heroic writes a log each time the game starts. Run the game once from Heroic, then diagnose "
+            "again, so Diagnose can recognise more problems.",
+        )]
+    when = f", last written {facts.log_modified}" if facts.log_modified else ""
+    cause = (f"Diagnose read the end of Heroic's log of the game's last start{when}. If the game has failed "
+             "since then, run it again from Heroic and diagnose again so the log is current.")
+    if facts.log_enabled is False:
+        cause += " Verbose logs are off now, so a new log will not hold what the game itself printed."
+    title = "Read Heroic's launch log"
+    if facts.log_modified:
+        title += f" written {facts.log_modified}"
+    return [_context("log-read", title, cause, evidence=facts.log_path, from_log=True),
+            *_unrecognised_rows(facts, rule_matched_log)]
 
 
 def _log_rows(facts: Facts, rule_matched_log: bool) -> list[Finding]:
-    if facts.native:
+    if facts.native or facts.launcher == "lutris":
         return []
+    if facts.launcher == "heroic":
+        return _heroic_log_rows(facts, rule_matched_log)
     readable = facts.launch_options_readable
     logging_on = readable and proton_log.logging_enabled(facts.launch_options)
     if facts.log_lines is None:
@@ -402,22 +559,8 @@ def _log_rows(facts: Facts, rule_matched_log: bool) -> list[Finding]:
     title = "Read the Proton log"
     if facts.log_modified:
         title += f" written {facts.log_modified}"
-    rows.append(_context("log-read", title, cause, evidence=facts.log_path))
-
-    if not rule_matched_log:
-        problems = [line.strip() for line in facts.log_lines if proton_log.is_problem_line(line)]
-        if problems:
-            count = len(problems)
-            if count == 1:
-                title = "1 line in the log looks like a problem ProtonShift does not recognise"
-            else:
-                title = f"{count} lines in the log look like problems ProtonShift does not recognise"
-            rows.append(_context(
-                "log-unrecognised", title,
-                "They may still explain the trouble. Read them in the log, or search the web for them "
-                "together with the game's name.",
-                evidence=problems[0][:_MAX_EVIDENCE],
-            ))
+    rows.append(_context("log-read", title, cause, evidence=facts.log_path, from_log=True))
+    rows.extend(_unrecognised_rows(facts, rule_matched_log))
     return rows
 
 
@@ -433,7 +576,8 @@ def _system_rows(checks: Sequence[Check], facts: Facts) -> list[Finding]:
             severity = "ok"
         else:
             severity = "context"
-        rows.append(Finding(check.id, severity, check.title, check.detail, "", check.fix, "", "system", ()))
+        rows.append(Finding(check.id, severity, check.title, check.detail, "", check.fix, "", "system", (),
+                            about_pc=check.id in system_checks.MACHINE_CHECK_IDS))
     return rows
 
 
@@ -496,9 +640,14 @@ def summarize(findings: Sequence[Finding]) -> str:
     return "No problems found."
 
 
-def to_row(f: Finding) -> dict[str, object]:
-    """A finding as plain str/bool/list values, safe to hand to QML."""
-    return {
+def to_row(f: Finding, *, markers: bool = False) -> dict[str, object]:
+    """A finding as plain str/bool/list values, safe to hand to QML.
+
+    ``markers`` adds ``aboutPc`` (the finding is about this computer, not the
+    game) and ``fromLog`` (it rests on the game's log). They are opt-in so the
+    row keeps the shape older callers read.
+    """
+    row: dict[str, object] = {
         "id": f.id,
         "severity": f.severity,
         "title": f.title,
@@ -510,6 +659,10 @@ def to_row(f: Finding) -> dict[str, object]:
         "manual": [a.text for a in f.actions if a.type == "manual"],
         "canApply": any(a.type != "manual" for a in f.actions),
     }
+    if markers:
+        row["aboutPc"] = f.about_pc
+        row["fromLog"] = f.from_log
+    return row
 
 
 # --------------------------------------------------------------------------- #
@@ -522,13 +675,20 @@ class Report:
     findings: list[Finding]
     summary: str
     # Current settings, None when unreadable. For a shortcut: its launch
-    # options and the Proton build forced for it, for planning only.
-    state: GameState | None
-    can_apply: bool  # False for shortcuts and unreadable configs
+    # options and the Proton build forced for it, for planning only. For a
+    # Heroic game: a HeroicState (plan it with fix_apply.plan_for). Lutris: None.
+    state: GameState | HeroicState | None
+    can_apply: bool  # False for shortcuts, Lutris games and unreadable configs
     steam_running: bool | None
     log_path: str
-    paths: tuple[Path | None, Path | None]  # (localconfig.vdf, config.vdf) for apply/undo
+    paths: tuple[Path | None, Path | None]  # (localconfig.vdf, config.vdf) for apply/undo; Steam only
     native: bool = False  # diagnosed as a native Linux game (guess_native, or the caller said so)
+    source: str = "steam"  # "steam" | "shortcut" | "heroic" | "lutris"
+    # Whether the game's own settings could be read at all, and why not when not.
+    settings_readable: bool = True
+    settings_reason: str = ""
+    log_modified_at: float | None = None  # the log's modification time (epoch seconds) when there is a log
+    launcher_running: bool | None = None  # Steam, or Heroic; None when unknown (always for Lutris)
 
 
 def _quiet(read: Callable[[], T], fallback: T) -> T:
@@ -553,47 +713,306 @@ def _installed_runtimes(root: Path | None) -> list[str]:
     return found
 
 
-def collect(
-    app_id: str,
-    *,
-    install_path: str,
-    prefix_path: str,
-    shortcut_options: str | None,
-    native: bool,
-    protondb_tier: str,
-) -> Report:
-    """Gather everything about one game and diagnose it. Reads only; never raises for missing data.
+# --------------------------------------------------------------------------- #
+# the machine: read once, shared by every game
+# --------------------------------------------------------------------------- #
 
-    ``shortcut_options`` not None means a Non-Steam shortcut whose launch
-    options are given (Steam keeps them in the shortcut, not in localconfig).
+# Names the checks look up on the PATH. Inside ProtonShift's Flatpak such a
+# lookup asks the host (a process), so these are looked up once, up front.
+_COMMON_TOOLS = (*KNOWN_COMMANDS, *(need[0] for need in launch_check.ENV_NEEDS.values()),
+                 "gamemoderun", "mangohud", "umu-run", "wine")
+
+
+class ToolLookup:
+    """``tool_exists`` for the checks, asking :func:`tool_check.is_tool_available` once per name.
+
+    Outside a Flatpak that lookup starts no process. Inside ProtonShift's
+    Flatpak it asks the host once per name; the common names are asked while
+    the machine is gathered, so a game whose wrapper is one of them costs
+    nothing, and an uncommon wrapper costs one host lookup the first time.
     """
-    steam_app = shortcut_options is None
-    root = _quiet(lambda: steam.discover_games()[0], None)
+
+    def __init__(self) -> None:
+        self._known: dict[str, bool] = {}
+
+    def __call__(self, name: str) -> bool:
+        if name not in self._known:
+            self._known[name] = bool(_quiet(lambda: tool_check.is_tool_available(name), False))
+        return self._known[name]
+
+
+@dataclass(frozen=True)
+class Machine:
+    """Everything Diagnose needs that does not depend on the game, read once by :func:`gather_machine`.
+
+    A map that could not be read is None, never empty: an empty map means
+    the file was read and holds nothing for any game.
+    """
+
+    steam_root: Path | None = None
+    localconfig: Path | None = None
+    config_vdf: Path | None = None
+    launch_options: Mapping[str, object] | None = None  # app id -> LaunchOptions; None = unreadable
+    compat_tools: Mapping[str, object] | None = None  # app id -> forced tool; None = unreadable
+    steam_files: bool = False  # both files exist, so a Steam game's settings can be written
+    available_tools: tuple[str, ...] = ("",)
+    runtimes: tuple[str, ...] = ()
+    gpu_vendors: frozenset[str] = frozenset()
+    session: str = ""
+    rules: tuple[Rule, ...] = ()  # the bundled pack
+    steam_flavor: str = "unknown"
+    host_checks: tuple[Check, ...] = ()  # Vulkan and 32-bit Vulkan with this computer's drivers
+    steam_running: bool | None = None
+    heroic_running: bool | None = None
+    heroic_root: Path | None = None
+    heroic_flatpak: bool = False
+    lutris_flatpak: bool | None = None  # None = no Lutris found
+    lutris_proton_dirs: tuple[Path, ...] | None = None  # None = Steam's library list unreadable
+    # slug -> game; None = read Lutris's list the first time a Lutris game is checked.
+    lutris_games: Mapping[str, LutrisGame] | None = field(default=None, compare=False, repr=False)
+    tool_exists: Callable[[str], bool] = field(default_factory=ToolLookup, compare=False, repr=False)
+    sandboxed: bool = False  # ProtonShift itself runs as a Flatpak
+    host_root: Path = steam.FLATPAK_HOST_ROOT  # where the host's /usr is seen from the sandbox
+    _later: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+    def path_state(self, path: Path) -> bool | None:
+        """:func:`path_state` on this machine, in the shape the launcher checks take."""
+        return path_state(path, self)
+
+    def lutris_game(self, slug: str) -> LutrisGame | None:
+        """The Lutris game with this slug; Lutris's list is read once, when first needed."""
+        games = self.lutris_games
+        if games is None:
+            if "lutris" not in self._later:
+                self._later["lutris"] = _quiet(lambda: {g.app_id: g for g in lutris.discover_lutris_games()}, {})
+            games = self._later["lutris"]
+        return games.get(slug)
+
+
+def gather_machine(*, run: Callable[..., Any] | None = None) -> Machine:
+    """Read everything that does not depend on the game. Never raises; a failed read is an unknown."""
+    run = run or host.host_run
+    root = _quiet(steam.get_steam_root, None)
     localconfig = _quiet(lambda: steam.get_localconfig_path(root), None) if root else None
     config_vdf = compat_tool.get_config_vdf_path(root) if root else None
+    launch_options = _quiet(lambda: vdf_config.read_all_launch_options(localconfig), None) if localconfig else None
+    compat_tools = _quiet(lambda: vdf_config.read_all_compat_tools(config_vdf), None) if config_vdf else None
+    steam_files = bool(localconfig and config_vdf and _quiet(
+        lambda: localconfig.is_file() and config_vdf.is_file(), False))
 
+    sandboxed = bool(_quiet(host.in_flatpak, False))
+    lookup = ToolLookup()
+    if sandboxed:
+        for name in _COMMON_TOOLS:
+            lookup(name)
+
+    heroic_root = _quiet(heroic.resolve_heroic_root, None)
+    proton_dirs = _quiet(lutris.proton_search_dirs, None)
+    lutris_install = _quiet(lutris.find_install, None)
+    return Machine(
+        steam_root=root,
+        localconfig=localconfig,
+        config_vdf=config_vdf,
+        launch_options=launch_options,
+        compat_tools=compat_tools,
+        steam_files=steam_files,
+        available_tools=tuple(_quiet(lambda: steam.get_available_proton_tools(root), [""])),
+        runtimes=tuple(_quiet(lambda: _installed_runtimes(root), [])),
+        gpu_vendors=_quiet(lambda: gpu_vendors(gpu.get_gpu_info()), frozenset()),
+        session=_quiet(session_type, ""),
+        rules=tuple(_quiet(lambda: fix_pack.load_bundled_pack().rules, [])),
+        steam_flavor=_quiet(lambda: system_checks.steam_flavor(root), "unknown"),
+        host_checks=tuple(_quiet(lambda: system_checks.machine_checks(flavor="native", run=run), [])),
+        steam_running=_quiet(lambda: system_checks.steam_running(run), None),
+        heroic_running=_quiet(lambda: heroic_log.heroic_running(run), None),
+        heroic_root=heroic_root,
+        heroic_flatpak=bool(heroic_root and _quiet(lambda: heroic.is_flatpak_root(heroic_root), False)),
+        lutris_flatpak=lutris_install.flatpak if lutris_install is not None else None,
+        lutris_proton_dirs=tuple(proton_dirs) if proton_dirs is not None else None,
+        tool_exists=lookup,
+        sandboxed=sandboxed,
+    )
+
+
+def pc_checks(machine: Machine) -> list[Check]:
+    """The checks to publish about this PC (the library's "This PC" line, the System page).
+
+    They are the host's driver checks, unless every launcher found here is a
+    Flatpak: those bring their own graphics drivers, so the host's say nothing
+    about the games and come back as unknown. With a native launcher, or none
+    found, they are as :func:`gather_machine` read them. A check that is not
+    about the host's graphics drivers is never changed.
+    """
+    flatpaks: list[bool] = []
+    if machine.steam_flavor in ("flatpak", "native"):
+        flatpaks.append(machine.steam_flavor == "flatpak")
+    if machine.heroic_root is not None:
+        flatpaks.append(machine.heroic_flatpak)
+    if machine.lutris_flatpak is not None:
+        flatpaks.append(machine.lutris_flatpak)
+    if not flatpaks or not all(flatpaks):
+        return list(machine.host_checks)
+    detail = ("The launchers on this PC run as Flatpaks, which bring their own graphics drivers, "
+              "so the drivers installed on this computer were not checked.")
+    return [system_checks.demote_host_check(c, detail) if c.id in system_checks.MACHINE_CHECK_IDS else c
+            for c in machine.host_checks]
+
+
+def _machine_rows(machine: Machine, flatpak: bool, launcher: str) -> list[Check]:
+    """The Vulkan checks for a game of ``launcher``: unknown (and nothing run) when it is a Flatpak."""
+    if flatpak:
+        return _quiet(lambda: system_checks.machine_checks(flavor="flatpak", launcher=launcher), [])
+    return list(machine.host_checks)
+
+
+def _game_rows(install: Path | None, prefix: Path | None) -> list[Check]:
+    return _quiet(lambda: system_checks.game_checks(install_path=install, prefix_path=prefix), [])
+
+
+# --------------------------------------------------------------------------- #
+# ProtonShift's own Flatpak
+# --------------------------------------------------------------------------- #
+
+# What --filesystem=host-os shows of the host under /run/host.
+_HOST_OS_DIRS = frozenset({"usr", "bin", "sbin", "lib", "lib32", "lib64"})
+
+
+def host_view(path: str | Path, machine: Machine) -> Path | None:
+    """Where ProtonShift can test whether a host path exists, or None when it cannot.
+
+    Outside a Flatpak, the path itself. Inside ProtonShift's Flatpak, the
+    sandbox has its own /usr and /etc: a path under the folders host-os shows
+    is tested under ``/run/host`` (when that is visible); one under the home
+    folder is tested as is (the home is shared); anywhere else only an
+    existing path is trusted, since the sandbox may simply not see the place.
+    """
+    p = Path(path)
+    if not machine.sandboxed or not p.is_absolute():
+        return p
+    parts = p.parts
+    top = parts[1] if len(parts) > 1 else ""
+    if top in _HOST_OS_DIRS:
+        visible = _quiet(lambda: (machine.host_root / "usr").is_dir(), False)
+        return machine.host_root / p.relative_to("/") if visible else None
+    home = Path.home()
+    if p == home or home in p.parents:
+        return p
+    return p if _quiet(p.exists, False) else None
+
+
+def path_state(path: str | Path, machine: Machine) -> bool | None:
+    """For the launcher checks: True when the host path is there, False when gone, None when it can't be told.
+
+    Outside ProtonShift's Flatpak this tests the path as given. Inside it,
+    through :func:`host_view`: a path the sandbox cannot see is None, so a
+    check says it could not check, never that something is gone.
+    """
+    seen = host_view(path, machine)
+    if seen is None:
+        return None
+    try:
+        return seen.exists()
+    except (OSError, ValueError):
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# which game
+# --------------------------------------------------------------------------- #
+
+SOURCES = ("steam", "shortcut", "heroic", "lutris")
+
+
+@dataclass(frozen=True)
+class GameRef:
+    """One game of any launcher, with what the library knows about it.
+
+    ``source`` is one of :data:`SOURCES`. Paths are as the library shows them
+    ("" when unknown). ``shortcut_options`` holds a Non-Steam shortcut's launch
+    options (Steam keeps them in the shortcut). ``store`` is a Heroic game's
+    store (``epic``, ``gog``, ``amazon``, ``sideload``), which names its log.
+    ``platform`` is a Heroic game's platform as the library names it
+    (``windows``, ``linux``, ``mac``, ``browser``), "" when unknown.
+    ``lutris`` is the Lutris game when the caller has it; otherwise it is
+    found again by its slug (``app_id``) among the games the machine read.
+    """
+
+    source: str
+    app_id: str
+    install_path: str = ""
+    prefix_path: str = ""
+    native: bool = False
+    shortcut_options: str | None = None
+    protondb_tier: str = ""
+    store: str = ""
+    platform: str = ""
+    lutris: LutrisGame | None = field(default=None, compare=False, hash=False, repr=False)
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any], *, protondb_tier: str = "") -> GameRef:
+        """A ref from a library row as ``controllers/games_controller.py`` builds it."""
+        source = str(row.get("source") or "steam")
+        return cls(
+            source=source,
+            app_id=str(row.get("appId") or ""),
+            install_path=str(row.get("installPath") or ""),
+            prefix_path=str(row.get("compatdataPath") or ""),
+            native=source == "heroic" and row.get("prefixKind") == "none",
+            shortcut_options=str(row.get("launchOptions") or "") if source == "shortcut" else None,
+            protondb_tier=protondb_tier,
+            store=str(row.get("store") or "") if source == "heroic" else "",
+            platform=str(row.get("platform") or "") if source == "heroic" else "",
+        )
+
+
+def _path(text: str) -> Path | None:
+    return Path(text) if text else None
+
+
+# --------------------------------------------------------------------------- #
+# gathering one game
+# --------------------------------------------------------------------------- #
+
+def _read_log(log_file: Path | None) -> tuple[tuple[str, ...] | None, str, float | None, bool]:
+    """``(lines, modified label, modified time, unreadable)``; no log is ``(None, "", None, False)``."""
+    if log_file is None:
+        return None, "", None, False
+    try:
+        lines = tuple(proton_log.read_tail(log_file).text.splitlines())
+        mtime = log_file.stat().st_mtime
+    except FileNotFoundError:
+        return None, "", None, False
+    except (OSError, ValueError):
+        return None, "", None, True
+    return lines, proton_log.modified_label(log_file), mtime, False
+
+
+def _collect_steam(ref: GameRef, machine: Machine) -> Report:
+    app_id = ref.app_id
+    steam_app = ref.source == "steam"
     if steam_app:
-        readable, options = (False, "")
-        if localconfig:
-            readable, options = _quiet(lambda: read_launch_options(localconfig, app_id), (False, ""))
+        readable, options = False, ""
+        if machine.localconfig and machine.launch_options is not None:
+            readable, options = True, machine.launch_options.get(app_id, "")
     else:
-        readable, options = True, shortcut_options or ""
+        readable, options = True, ref.shortcut_options or ""
     if not isinstance(options, str):
         readable, options = False, ""
-    ok, tool = (False, "")
-    if config_vdf:
-        ok, tool = _quiet(lambda: compat_tool.read_compat_tool(config_vdf, app_id), (False, ""))
-    tool_known = ok and isinstance(tool, str)
-    tool = tool if tool_known else ""
+    tool: object = ""
+    tool_known = machine.config_vdf is not None and machine.compat_tools is not None
+    if tool_known and machine.compat_tools is not None:
+        tool = machine.compat_tools.get(app_id, "")
+    tool_known = tool_known and isinstance(tool, str)
+    tool = tool if tool_known and isinstance(tool, str) else ""
 
-    install = Path(install_path) if install_path else None
-    prefix = Path(prefix_path) if prefix_path else None
+    install = _path(ref.install_path)
+    prefix = _path(ref.prefix_path)
+    native = ref.native
     if steam_app and not native:
         # The library has no native flag for Steam games, so it is guessed here.
         native = _quiet(lambda: guess_native(tool if tool_known else None, prefix, install), False)
     family, major = proton_facts(tool, native)
-    available = list(_quiet(lambda: steam.get_available_proton_tools(root), [""]))
-    runtimes = _quiet(lambda: _installed_runtimes(root), [])
+    available = list(machine.available_tools)
     if steam_provides(tool) and tool not in available:
         # Steam downloads its own Proton builds and runtimes when a game needs
         # one, and their internal names are not on disk to compare with, so
@@ -606,21 +1025,15 @@ def collect(
         available_tools=available,
         install_path=install,
         prefix_path=prefix,
-        installed_app_ids=runtimes,
-        tool_exists=tool_check.is_tool_available,
-        protondb_tier=protondb_tier,
+        installed_app_ids=list(machine.runtimes),
+        tool_exists=machine.tool_exists,
+        protondb_tier=ref.protondb_tier,
+        shortcut=ref.source == "shortcut",
+        path_state=machine.path_state,
     ), [])
 
     log_file = None if native else proton_log.log_path(app_id)
-    log_lines: tuple[str, ...] | None = None
-    log_modified = ""
-    if log_file is not None:
-        try:
-            log_lines = tuple(proton_log.read_tail(log_file).text.splitlines())
-            log_modified = proton_log.modified_label(log_file)
-        except (OSError, ValueError):
-            log_lines = None
-
+    log_lines, log_modified, log_mtime, _unreadable = _read_log(log_file)
     facts = Facts(
         app_id=app_id,
         steam_app=steam_app,
@@ -630,20 +1043,21 @@ def collect(
         compat_tool=tool,
         proton_family=family,
         proton_major=major,
-        gpu_vendors=_quiet(lambda: gpu_vendors(gpu.get_gpu_info()), frozenset()),
-        session=_quiet(session_type, ""),
+        gpu_vendors=machine.gpu_vendors,
+        session=machine.session,
         log_lines=log_lines,
         log_modified=log_modified,
         log_path=steam.host_display_path(log_file) if log_lines is not None and log_file else "",
     )
-    checks = _quiet(lambda: system_checks.run_checks(
-        steam_root=root, install_path=install, prefix_path=prefix, run=host.host_run,
-    ), [])
-    rules = [*fix_pack.load_bundled_pack().rules, *_quiet(lambda: fix_pack.user_rules(app_id), [])]
+    checks = [*_machine_rows(machine, machine.steam_flavor == "flatpak", "Steam"), *_game_rows(install, prefix)]
+    rules = [*machine.rules, *_quiet(lambda: fix_pack.user_rules(app_id), [])]
     findings = diagnose(facts, rules=rules, launch_findings=launch_findings, checks=checks)
 
+    state: GameState | None
     if steam_app:
-        state = read_state(localconfig, config_vdf, app_id)
+        lo = machine.launch_options.get(app_id, "") if machine.launch_options is not None else None
+        ct = machine.compat_tools.get(app_id, "") if machine.compat_tools is not None else None
+        state = GameState(lo, ct) if (machine.steam_files and isinstance(lo, str) and isinstance(ct, str)) else None
     else:
         # ProtonShift cannot write a shortcut, but a plan still has to start
         # from its real Proton build, or "use Steam's default" looks done.
@@ -654,8 +1068,209 @@ def collect(
         summary=summarize(findings),
         state=state,
         can_apply=steam_app and state is not None,
-        steam_running=_quiet(lambda: system_checks.steam_running(host.host_run), None),
+        steam_running=machine.steam_running,
         log_path=str(log_file) if log_file else "",
-        paths=(localconfig, config_vdf),
+        paths=(machine.localconfig, machine.config_vdf),
         native=native,
+        source=ref.source,
+        settings_readable=readable,
+        settings_reason="" if readable else "Steam's settings for this game could not be read",
+        log_modified_at=log_mtime,
+        launcher_running=machine.steam_running,
     )
+
+
+def _collect_heroic(ref: GameRef, machine: Machine) -> Report:
+    app_id = ref.app_id
+    native = ref.native
+    install = _path(ref.install_path)
+    prefix = _path(ref.prefix_path)
+    settings = _quiet(lambda: heroic_config.read_launch_settings(app_id), None)
+    rows = _quiet(lambda: heroic_check.check_heroic(
+        settings=settings, install_path=install, is_native=native, flatpak=machine.heroic_flatpak,
+        tool_exists=machine.tool_exists, path_state=machine.path_state, platform=ref.platform,
+    ), [])
+
+    if not heroic_check.covered(ref.platform):
+        # Only what check_heroic says about it: Diagnose does not look further.
+        facts = Facts(
+            app_id=app_id, steam_app=False, native=False, launch_options="", launch_options_readable=False,
+            compat_tool="", proton_family="", proton_major=None, gpu_vendors=machine.gpu_vendors,
+            session=machine.session, log_lines=None, log_modified="", launcher="heroic",
+            log_enabled=False,  # no log rows: a browser app has no launch log to wait for
+        )
+        findings = diagnose(facts, rules=[], launch_findings=rows, checks=[])
+        return Report(
+            app_id=app_id, findings=findings, summary=summarize(findings), state=None, can_apply=False,
+            steam_running=machine.steam_running, log_path="", paths=(None, None), native=False,
+            source="heroic", settings_readable=False, settings_reason="Diagnose does not cover browser apps",
+            launcher_running=machine.heroic_running,
+        )
+
+    wine = settings.wine if settings is not None else None
+    runner = "" if native or wine is None else {"proton": "proton", "wine": "wine"}.get(wine.type, "")
+    family, major = heroic_proton_facts(wine.name) if runner == "proton" and wine is not None else ("", None)
+
+    game = heroic.HeroicGame(app_id=app_id, name="", store=ref.store, install_path=install, prefix_path=prefix,
+                             platform="linux" if native else "windows")
+    log_file = None
+    if not native and machine.heroic_root is not None:
+        log_file = _quiet(lambda: heroic_log.log_path(game, machine.heroic_root), None)
+    log_lines, log_modified, log_mtime, unreadable = _read_log(log_file)
+    facts = Facts(
+        app_id=app_id,
+        steam_app=False,
+        native=native,
+        launch_options="",
+        launch_options_readable=settings is not None,
+        compat_tool=wine.name if wine is not None else "",
+        proton_family=family,
+        proton_major=major,
+        gpu_vendors=machine.gpu_vendors,
+        session=machine.session,
+        log_lines=log_lines,
+        log_modified=log_modified,
+        log_path=steam.host_display_path(log_file) if log_file is not None and (log_lines is not None or unreadable)
+        else "",
+        launcher="heroic",
+        runner=runner,
+        wrappers=tuple(exe for exe, _ in settings.wrappers) if settings is not None else (),
+        env=tuple(settings.env) if settings is not None else (),
+        log_enabled=settings.verbose_logs if settings is not None else None,
+        log_unreadable=unreadable,
+    )
+    checks = [*_machine_rows(machine, machine.heroic_flatpak, "Heroic"), *_game_rows(install, prefix)]
+    rules = [r for r in machine.rules if "heroic" in r.launchers]
+    findings = diagnose(facts, rules=rules, launch_findings=rows, checks=checks)
+
+    state = fix_apply.heroic_state(settings)
+    if settings is not None:
+        reason = ""
+    elif machine.heroic_root is None:
+        reason = "Heroic was not found on this computer"
+    else:
+        reason = "Heroic's settings file could not be read"
+    return Report(
+        app_id=app_id,
+        findings=findings,
+        summary=summarize(findings),
+        state=state,
+        can_apply=state is not None and snapshots.heroic_id_ok(app_id),
+        steam_running=machine.steam_running,
+        log_path=str(log_file) if log_file is not None else "",
+        paths=(None, None),
+        native=native,
+        source="heroic",
+        settings_readable=settings is not None,
+        settings_reason=reason,
+        log_modified_at=log_mtime,
+        launcher_running=machine.heroic_running,
+    )
+
+
+def _lutris_unknown(ref: GameRef, machine: Machine, reason: str, findings: list[Finding]) -> Report:
+    return Report(
+        app_id=ref.app_id, findings=findings, summary=summarize(findings), state=None, can_apply=False,
+        steam_running=machine.steam_running, log_path="", paths=(None, None), native=ref.native,
+        source="lutris", settings_readable=False, settings_reason=reason,
+    )
+
+
+def _collect_lutris(ref: GameRef, machine: Machine) -> Report:
+    game = ref.lutris or machine.lutris_game(ref.app_id)
+    if game is None:
+        finding = Finding("lutris-game-unknown", "context", "Could not find this game in Lutris",
+                          "Lutris's list of installed games does not hold it any more, so it was not checked.",
+                          "", "", "", "check", ())
+        return _lutris_unknown(ref, machine, "Lutris no longer lists this game", [finding])
+    facts = Facts(
+        app_id=ref.app_id, steam_app=False, native=game.is_native, launch_options="",
+        launch_options_readable=False, compat_tool="", proton_family="", proton_major=None,
+        gpu_vendors=machine.gpu_vendors, session=machine.session, log_lines=None, log_modified="",
+        launcher="lutris",
+    )
+    if not lutris_check.covered(game.runner):
+        # Only what check_lutris says about it: Diagnose does not look further.
+        rows = _quiet(lambda: lutris_check.check_lutris(
+            game=game, config=None, tool_exists=machine.tool_exists, path_state=machine.path_state), [])
+        findings = diagnose(facts, rules=[], launch_findings=rows, checks=[])
+        reason = f"Diagnose does not cover {game.runner} games" if game.runner else \
+            "Diagnose does not cover games without a runner"
+        return _lutris_unknown(ref, machine, reason, findings)
+
+    config = _quiet(lambda: lutris_config.merged_config(game), None)
+    dirs = list(machine.lutris_proton_dirs) if machine.lutris_proton_dirs is not None else None
+    rows = _quiet(lambda: lutris_check.check_lutris(
+        game=game, config=config, tool_exists=machine.tool_exists, proton_dirs=dirs, path_state=machine.path_state,
+    ), [])
+    install = _path(ref.install_path) or game.install_path or (Path(game.directory).expanduser()
+                                                               if game.directory else None)
+    prefix = _path(ref.prefix_path) or game.prefix_path
+    checks = [*_machine_rows(machine, game.is_flatpak, "Lutris"), *_game_rows(install, prefix)]
+    findings = diagnose(facts, rules=[], launch_findings=rows, checks=checks)
+    return Report(
+        app_id=ref.app_id,
+        findings=findings,
+        summary=summarize(findings),
+        state=None,
+        can_apply=False,  # ProtonShift never writes a Lutris game's settings
+        steam_running=machine.steam_running,
+        log_path="",
+        paths=(None, None),
+        native=game.is_native,
+        source="lutris",
+        settings_readable=config is not None,
+        settings_reason="" if config is not None else "Lutris's settings for this game could not be read",
+    )
+
+
+def collect_game(ref: GameRef, machine: Machine | None = None) -> Report:
+    """Diagnose one game of any launcher. Reads only; never raises for missing data.
+
+    ``machine`` is what :func:`gather_machine` read; a fresh one is gathered
+    when none is given. With one, checking the game starts no process and
+    parses no Steam VDF file.
+    """
+    if machine is None:
+        machine = gather_machine()
+    if ref.source in ("steam", "shortcut"):
+        return _collect_steam(ref, machine)
+    if ref.source == "heroic":
+        return _collect_heroic(ref, machine)
+    if ref.source == "lutris":
+        return _collect_lutris(ref, machine)
+    finding = Finding("source-unknown", "context", "Diagnose does not know this kind of game",
+                      f"The game comes from {ref.source or 'an unknown launcher'}, which Diagnose does not check.",
+                      "", "", "", "check", ())
+    return Report(
+        app_id=ref.app_id, findings=[finding], summary=summarize([finding]), state=None, can_apply=False,
+        steam_running=machine.steam_running, log_path="", paths=(None, None), source=ref.source,
+        settings_readable=False, settings_reason=f"Diagnose does not cover {ref.source or 'these'} games",
+    )
+
+
+def collect(
+    app_id: str,
+    *,
+    install_path: str,
+    prefix_path: str,
+    shortcut_options: str | None,
+    native: bool,
+    protondb_tier: str,
+) -> Report:
+    """Gather everything about one Steam game or shortcut and diagnose it. Reads only; never raises for missing data.
+
+    ``shortcut_options`` not None means a Non-Steam shortcut whose launch
+    options are given (Steam keeps them in the shortcut, not in localconfig).
+    The same as :func:`collect_game` with a fresh :class:`Machine`.
+    """
+    ref = GameRef(
+        source="steam" if shortcut_options is None else "shortcut",
+        app_id=app_id,
+        install_path=install_path,
+        prefix_path=prefix_path,
+        native=native,
+        shortcut_options=shortcut_options,
+        protondb_tier=protondb_tier,
+    )
+    return collect_game(ref)

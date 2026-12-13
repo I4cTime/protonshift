@@ -85,6 +85,47 @@ def read_launch_options(config_path: Path, app_id: str) -> tuple[bool, str]:
     return True, app.get("LaunchOptions", "")
 
 
+def read_all_launch_options(config_path: Path) -> dict[str, object] | None:
+    """Every game's ``LaunchOptions`` from one parse, or None when the file can't be read.
+
+    The batch form of :func:`read_launch_options` for a scan of the whole
+    library: ``result.get(app_id, "")`` gives what ``read_launch_options``
+    gives for a file it could read, and None stands for its ``ok`` False. A
+    missing file is ``{}``, as there it is ``(True, "")``. Values are kept as
+    the file has them; a caller checks they are text.
+    """
+    try:
+        data = _load_vdf_strict(config_path)
+        apps = _get_apps_node(data)
+        if not apps:
+            return {}
+        return {str(k): v.get("LaunchOptions", "") for k, v in apps.items() if isinstance(v, dict)}
+    except (VdfParseError, AttributeError, TypeError):
+        # A node of the wrong type makes the single reader raise too: unreadable either way.
+        return None
+
+
+def read_all_compat_tools(config_path: Path) -> dict[str, object] | None:
+    """Every game's forced compatibility tool from one parse of config.vdf, or None when unreadable.
+
+    The batch form of ``compat_tool.read_compat_tool``: ``result.get(app_id,
+    "")`` gives the same tool name, and None stands for its ``ok`` False.
+    """
+    from .compat_tool import _mapping_node  # compat_tool imports this module
+
+    try:
+        data = _load_vdf_strict(config_path)
+        mapping = _mapping_node(data)
+        if not mapping:
+            return {}
+        return {
+            str(k): (v.get("name", "") if isinstance(v, dict) else (v or ""))
+            for k, v in mapping.items()
+        }
+    except (VdfParseError, AttributeError, TypeError):
+        return None
+
+
 def set_launch_options(config_path: Path, app_id: str, options: str) -> bool:
     """Set LaunchOptions for a game. Returns False (writing nothing) if the
     existing file can't be parsed - never overwrites an unreadable config."""

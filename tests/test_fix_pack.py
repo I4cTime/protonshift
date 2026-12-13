@@ -101,6 +101,7 @@ def test_full_rule_parses() -> None:
                 "proton_family": ["ge"],
                 "proton_major_min": 8,
                 "proton_major_max": 9,
+                "runner": ["proton"],
                 "launch_has": ["gamemoderun"],
                 "env_set": ["DXVK_HUD"],
                 "env_unset": ["PROTON_LOG"],
@@ -119,6 +120,8 @@ def test_full_rule_parses() -> None:
     assert r.when.gpu_vendor == ("nvidia", "amd")
     assert r.when.proton_major_min == 8 and r.when.proton_major_max == 9
     assert r.when.launch_has == ("gamemoderun",)
+    assert r.when.runner == ("proton",)
+    assert r.launchers == ("steam",)
     assert [a.type for a in r.actions] == [
         "env", "unset_env", "game_arg", "remove_word", "default_proton", "manual",
     ]
@@ -376,6 +379,174 @@ def test_when_env_names_reject(name: str, bad: Any) -> None:
 def test_when_env_lists_do_not_use_the_forbidden_list() -> None:
     # Conditions only read the launch options; checking for PATH is harmless.
     assert parse_rule(when_rule(env_set=["LD_PRELOAD"])).when.env_set == ("LD_PRELOAD",)
+
+
+@pytest.mark.parametrize("good", [["proton"], ["wine"], ["proton", "wine"], ["wine", "proton"]])
+def test_when_runner_accepts(good: list[str]) -> None:
+    assert parse_rule(when_rule(runner=good)).when.runner == tuple(good)
+
+
+def test_when_runner_absent_is_empty() -> None:
+    assert parse_rule(rule()).when.runner == ()
+
+
+@pytest.mark.parametrize(
+    "bad,fragment",
+    [
+        (["Proton"], "is not one of"),
+        (["steam"], "is not one of"),
+        (["native"], "is not one of"),
+        ([""], "is not one of"),
+        ([1], "must be a string"),
+        ([None], "must be a string"),
+        (["proton", "proton"], "twice"),
+        ([], "must not be empty"),
+        ("proton", "must be a list"),
+        ({"proton": True}, "must be a list"),
+        (None, "must be a list"),
+    ],
+)
+def test_when_runner_rejects(bad: Any, fragment: str) -> None:
+    message = rejects(when_rule(runner=bad), fragment)
+    assert message.startswith("when.runner:")
+
+
+def test_when_runner_alone_is_not_enough_to_match() -> None:
+    rejects(rule(match={"when": {"runner": ["proton"]}}, severity="advice"), "match: needs")
+
+
+# --------------------------------------------------------------------------- #
+# launchers
+# --------------------------------------------------------------------------- #
+
+def test_launchers_default_to_steam() -> None:
+    assert parse_rule(rule()).launchers == ("steam",)
+
+
+@pytest.mark.parametrize("good", [["steam"], ["heroic"], ["steam", "heroic"], ["heroic", "steam"]])
+def test_launchers_accepted(good: list[str]) -> None:
+    assert parse_rule(with_match(launchers=good, log=[LOG_LINE])).launchers == tuple(good)
+
+
+@pytest.mark.parametrize(
+    "bad,fragment",
+    [
+        (["lutris"], "is not one of"),
+        (["gog"], "is not one of"),
+        (["Steam"], "is not one of"),
+        (["steam", "epic"], "is not one of"),
+        ([""], "is not one of"),
+        ([1], "must be a string"),
+        ([["steam"]], "must be a string"),
+        (["steam", "steam"], "twice"),
+        (["heroic", "steam", "heroic"], "twice"),
+        ([], "must not be empty"),
+        ("steam", "must be a list"),
+        ({"steam": True}, "must be a list"),
+        (None, "must be a list"),
+        (True, "must be a list"),
+    ],
+)
+def test_launchers_rejected(bad: Any, fragment: str) -> None:
+    message = rejects(with_match(launchers=bad, log=[LOG_LINE]), fragment)
+    assert message.startswith("match.launchers:")
+
+
+@pytest.mark.parametrize("launchers", [["steam"], ["heroic"], ["steam", "heroic"]])
+def test_launchers_alone_do_not_count_as_a_narrowing_part(launchers: list[str]) -> None:
+    rejects(rule(match={"launchers": launchers}, severity="advice"), "match: needs")
+    rejects(
+        rule(match={"launchers": launchers, "when": {"gpu_vendor": ["amd"], "runner": ["wine"]}}, severity="advice"),
+        "match: needs",
+    )
+
+
+@pytest.mark.parametrize(
+    "match",
+    [
+        {"launchers": ["steam", "heroic"], "log": [LOG_LINE]},
+        {"launchers": ["heroic"], "when": {"launch_has": ["gamemoderun"]}},
+        {"launchers": ["steam", "heroic"], "when": {"env_set": ["DXVK_HUD"]}},
+    ],
+)
+def test_launchers_with_a_narrowing_part(match: dict[str, Any]) -> None:
+    parse_rule(rule(match=match, severity="advice"))
+
+
+def test_app_ids_with_steam_listed_explicitly() -> None:
+    r = parse_rule(rule(match={"launchers": ["steam"], "app_ids": ["570"]}, severity="advice"))
+    assert r.launchers == ("steam",) and r.app_ids == ("570",)
+
+
+@pytest.mark.parametrize("launchers", [["heroic"], ["steam", "heroic"], ["heroic", "steam"]])
+def test_app_ids_may_not_list_another_launcher(launchers: list[str]) -> None:
+    rejects(rule(match={"launchers": launchers, "app_ids": ["570"]}, severity="advice"), "app_ids may only list steam")
+    rejects(with_match(launchers=launchers, app_ids=["570"], log=[LOG_LINE]), "app_ids may only list steam")
+
+
+def heroic_env_rule(key: str, when: dict[str, Any] | None = None, launchers: list[str] | None = None) -> dict[str, Any]:
+    match: dict[str, Any] = {"launchers": launchers or ["steam", "heroic"], "log": [LOG_LINE]}
+    if when is not None:
+        match["when"] = when
+    return rule(match=match, actions=[{"type": "env", "key": key, "value": "1"}])
+
+
+@pytest.mark.parametrize("launchers", [["heroic"], ["steam", "heroic"]])
+@pytest.mark.parametrize(
+    "when",
+    [None, {"runner": ["wine"]}, {"runner": ["proton", "wine"]}, {"runner": ["wine", "proton"]},
+     {"proton_family": ["valve"]}, {"gpu_vendor": ["nvidia"]}],
+)
+def test_heroic_rule_setting_a_proton_variable_needs_the_proton_runner(
+    launchers: list[str], when: dict[str, Any] | None,
+) -> None:
+    rejects(heroic_env_rule("PROTON_ENABLE_WAYLAND", when, launchers), 'runner ["proton"]')
+
+
+@pytest.mark.parametrize("launchers", [["heroic"], ["steam", "heroic"]])
+def test_heroic_rule_setting_a_proton_variable_with_the_proton_runner(launchers: list[str]) -> None:
+    r = parse_rule(heroic_env_rule("PROTON_ENABLE_WAYLAND", {"runner": ["proton"]}, launchers))
+    assert r.when.runner == ("proton",) and r.launchers == tuple(launchers)
+
+
+def test_proton_runner_check_looks_at_every_action() -> None:
+    raw = heroic_env_rule("DXVK_HUD")
+    raw["actions"].append({"type": "env", "key": "PROTON_LOG", "value": "1"})
+    rejects(raw, 'runner ["proton"]')
+
+
+def test_steam_rule_setting_a_proton_variable_needs_no_runner() -> None:
+    raw = rule(actions=[{"type": "env", "key": "PROTON_ENABLE_WAYLAND", "value": "1"}])
+    assert parse_rule(raw).when.runner == ()
+    assert parse_rule(heroic_env_rule("PROTON_LOG", launchers=["steam"])).launchers == ("steam",)
+
+
+@pytest.mark.parametrize("key", ["DXVK_HUD", "WINE_CPU_TOPOLOGY", "MANGOHUD", "VKD3D_CONFIG"])
+def test_heroic_rule_setting_another_family_needs_no_runner(key: str) -> None:
+    assert parse_rule(heroic_env_rule(key)).when.runner == ()
+
+
+def test_heroic_rule_unsetting_a_proton_variable_needs_no_runner() -> None:
+    # Only setting is covered by the contract: removing a variable that does
+    # nothing on Wine does no harm.
+    raw = rule(
+        match={"launchers": ["heroic"], "when": {"env_set": ["PROTON_NO_ESYNC"]}},
+        severity="advice",
+        actions=[{"type": "unset_env", "key": "PROTON_NO_ESYNC"}],
+    )
+    assert parse_rule(raw).actions[0].type == "unset_env"
+
+
+def test_launchers_survive_a_pack_round_trip() -> None:
+    p = parse_pack(pack(
+        rule(id="both-launchers", match={"launchers": ["steam", "heroic"], "log": [LOG_LINE]}),
+        rule(id="steam-default"),
+        rule(id="bad-launcher", match={"launchers": ["lutris"], "log": [LOG_LINE]}),
+    ))
+    assert [(r.id, r.launchers) for r in p.rules] == [
+        ("both-launchers", ("steam", "heroic")), ("steam-default", ("steam",)),
+    ]
+    assert [rid for rid, _ in p.rejected] == ["bad-launcher"]
 
 
 # --------------------------------------------------------------------------- #
@@ -1129,6 +1300,7 @@ def test_user_rules_env_and_launch_arg(user_dir: Path) -> None:
     assert first.severity == "advice"
     assert first.app_ids == ("570",)
     assert first.title == "HUD" and first.cause == "Shows fps"
+    assert first.launchers == second.launchers == ("steam",)
     assert first.source == "" and first.verified == ""
     assert first.log == () and first.log_also == () and first.log_none == ()
     assert first.actions == (Action("env", key="DXVK_HUD", value="fps"),)
