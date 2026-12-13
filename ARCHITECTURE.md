@@ -188,6 +188,17 @@ shell. The format, the loader's limits and how to add a rule are in
 [docs/fix-pack.md](docs/fix-pack.md); `tests/test_fix_pack.py` enforces them
 for the bundled pack.
 
+A newer pack can be downloaded (`core/fix_pack_updates.py`, "Distribution"
+in docs/fix-pack.md). `FixPackController` (`fixPack` in QML) decides when:
+the Diagnose dialog asks once, and the answer is `fixPackUpdates` in
+`settings.json` (absent until answered). After a yes, `maybeCheck` runs
+shortly after start and each time the Diagnose dialog opens, and checks only
+when the last attempt is a day old; Settings' "Check now" always checks. Its
+jobs (status, check, back to the built-in pack) run one at a time on a
+worker. `packChanged` makes `app.py` scan the library's health again, and an
+open Diagnose dialog runs its diagnosis again. While a downloaded pack is in
+use, every finding from one of its rules carries a tag naming the revision.
+
 ## `qml/` - pages and design system
 
 `qml/App/` is a local QML module (see `qmldir`) providing:

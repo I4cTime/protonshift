@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 
@@ -20,6 +20,7 @@ from .controllers import (
     DiagnoseController,
     DisplayController,
     EnvController,
+    FixPackController,
     GamepadController,
     GamesController,
     GamescopeController,
@@ -129,6 +130,15 @@ def main() -> int:
     # Steam keeps a shortcut's Proton build in the same file as a game's, by app id.
     launch.settingsWritten.connect(lambda app_id: rescan(app_id, ("steam", "shortcut")))
     heroic.settingsWritten.connect(lambda app_id: rescan(app_id, ("heroic",)))
+    # Fix pack updates: a newer pack (or going back to the built-in one)
+    # changes what the health scan finds, so the library is checked again.
+    # The scan gathers the active pack itself. A check only runs after the
+    # user said yes (asked once, in the Diagnose dialog): shortly after start
+    # here, and each time the Diagnose dialog opens; at most once a day.
+    fix_pack = FixPackController()
+    fix_pack.packChanged.connect(lambda: health.scan(library.games))
+    fix_pack.refresh()
+    QTimer.singleShot(5000, fix_pack.maybeCheck)
     # installed/removed builds should show up in the per-game Proton picker
     ge_proton.toolsChanged.connect(launch.reloadProton)
     ctx = engine.rootContext()
@@ -157,6 +167,7 @@ def main() -> int:
     ctx.setContextProperty("diagnose", diagnose)
     ctx.setContextProperty("health", health)
     ctx.setContextProperty("protonLog", proton_log)
+    ctx.setContextProperty("fixPack", fix_pack)
     ctx.setContextProperty("appVersion", __version__)
 
     engine.load(QUrl.fromLocalFile(str(QML_DIR / "main.qml")))
