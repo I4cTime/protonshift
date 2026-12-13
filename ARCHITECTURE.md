@@ -28,8 +28,12 @@ Roughly one module per integration or feature:
 
 - **Discovery**: `steam.py`, `steam_shortcuts.py` (Non-Steam shortcuts from
   the binary `shortcuts.vdf`), `heroic.py` (Epic, GOG, Amazon, sideloaded),
-  `heroic_config.py`, `lutris.py` - find installed games and their config
-  files across native and Flatpak installs of each launcher.
+  `heroic_config.py` (a game's settings over Heroic's global defaults, and
+  the only writer of its `GamesConfig/<id>.json`), `lutris.py` - find
+  installed games and their config files across native and Flatpak installs
+  of each launcher. `lutris_config.py` reads a Lutris game's YAML (game,
+  runner and system settings merged) with a small block-style reader, no
+  new dependency; what it cannot read with certainty is "could not check".
 - **Config editors**: `gamescope.py` (command building), `mangohud.py`,
   `scopebuddy.py`, `env_vars.py`, `vdf_config.py` (Steam launch options),
   `launch_merge.py` (places a snippet around `%command%` instead of
@@ -43,11 +47,16 @@ Roughly one module per integration or feature:
   `prefix.py`, `protontricks.py`, `fixes.py` (the user's own fixes),
   `launch_presets.py`, `profiles_storage.py`, `compat_tool.py`,
   `proton_log.py` (tail of `steam-<appid>.log`).
-- **Diagnose**: `diagnose.py` (one ranked list of findings; `collect` reads,
-  the rest is pure), fed by `launch_check.py`, `proton_log.py`, `fix_pack.py`
-  (the bundled `core/data/fix_pack.json` plus the user's fixes) and
-  `system_checks.py`; `fix_apply.py` plans, applies and undoes a fix, with
-  `snapshots.py` keeping what Undo needs.
+- **Diagnose**: `diagnose.py` (one ranked list of findings; reading is
+  `gather_machine` and `collect_game`, the rest is pure), fed by
+  `launch_check.py` and `proton_log.py` (Steam games and shortcuts),
+  `heroic_check.py` and `heroic_log.py` (a Heroic game's settings and its
+  last `launch.log`), `lutris_config.py` and `lutris_check.py` (a Lutris
+  game's merged settings), `fix_pack.py` (the bundled
+  `core/data/fix_pack.json` plus the user's fixes) and `system_checks.py`;
+  `fix_apply.py` plans, applies and undoes a fix, with `snapshots.py`
+  keeping what Undo needs. `health.py` turns a report into one state per
+  game for the library.
 - **The app itself**: `appearance.py` (styles, mode, accent), `sounds.py`
   (sound sets and stored settings), `updates.py` (manual update check).
 - **Shared low-level helpers**: `fsutil.py` (atomic writes, dir sizing),
@@ -107,16 +116,26 @@ runtime involved.
 `DiagnoseController` follows the same pattern, with the reading and the
 writing kept apart:
 
-1. **Collect on a worker.** `run` starts `diagnose.collect`, which reads
-   Steam's config, the Proton log tail, the system checks (host commands go
-   through `host_run`), the bundled fix pack and the user's fixes, and passes
-   a `Facts` to the pure `diagnose()`, which ranks the findings. Each run
-   carries a token; a result from an older run or another game is dropped.
-2. **Plan, pure.** "Fix this" calls `fix_apply.plan(actions, state, user=...)`
-   on the GUI thread (`user` for the user's own fixes, which may set any
-   variable, single-quoted; everything else is held to the pack's limits).
-   It reads nothing and returns the before and after `GameState`
-   (launch options and compatibility tool), which the dialog shows.
+1. **Collect on a worker.** `run` builds a `GameRef` from the selected
+   library row and calls `diagnose.collect_game`. What every game shares is
+   gathered once into a `diagnose.Machine` by `gather_machine`: Steam's two
+   config files, the Proton tools and runtimes, the GPU, the session, the fix
+   pack and the user's fixes, the Vulkan checks (host commands go through
+   `host_run`) and which launchers are running. `collect_game` then reads
+   only the game's own files, by source: Steam's config and the Proton log
+   tail for a Steam game or a shortcut, the game's Heroic settings and its
+   last `launch.log` for a Heroic game, the merged Lutris config for a Lutris
+   game. Each becomes a `Facts` for the pure `diagnose()`, which ranks the
+   findings. Rules apply only to the launchers they name; Lutris games are
+   not matched against the pack. Each run carries a token; a result from an
+   older run or another game is dropped.
+2. **Plan, pure.** "Fix this" calls `fix_apply.plan_for(actions, state,
+   user=...)` on the GUI thread (`user` for the user's own fixes, which may
+   set any variable, single-quoted; everything else is held to the pack's
+   limits). It reads nothing and returns the before and after state, which
+   the dialog shows as rows of only what changes: a `GameState` (launch
+   options and compatibility tool) for Steam, a `HeroicState` (environment
+   list, wrapper list, launcher arguments, the game's own build) for Heroic.
 3. **Snapshot, then write.** Apply plans again on a worker and calls
    `apply_change`, which re-reads Steam's files and refuses if they no longer
    match the plan's `before`, records a snapshot
@@ -130,10 +149,36 @@ writing kept apart:
    that snapshot's `before` nor its `after`, someone changed it since, and it
    refuses unless forced. Snapshots are on disk, so Undo survives a restart.
 
+A Heroic game goes through the second backend, `apply_heroic` and
+`undo_latest_heroic`, with the same order and promises. It writes only
+through `heroic_config.write_launch_state`, only the parts that differ
+between before and after (so a setting the game inherits from Heroic's
+defaults stays inherited), and keeps its snapshots in their own store
+(`snapshots/heroic/`); Steam's snapshot files are separate.
+
 After a write, `settingsWritten` makes `app.py` refresh the launch options
-editor (its text only when the launch options on disk changed or nothing is
-unsaved) and the diagnosis runs again. Non-Steam shortcuts get findings but no
-apply: there is no writer for the binary `shortcuts.vdf`.
+editor for a Steam game (its text only when the launch options on disk
+changed or nothing is unsaved) or the Heroic settings card for a Heroic game,
+rescan that game's health, and the diagnosis runs again. Non-Steam shortcuts
+get findings but no apply: there is no writer for the binary
+`shortcuts.vdf`. Lutris games get findings only; nothing writes a Lutris
+file.
+
+### Library health
+
+`HealthController` (`health` in QML) checks the whole library each time it
+finishes loading: one `gather_machine`, then `health.scan` runs
+`collect_game` and `health.assess` for every game on a worker and hands the
+results to QML in batches. A game is checked again after ProtonShift writes
+its settings (a Diagnose fix or undo, the launch options editor, the Proton
+picker, the Heroic settings card). The states (`attention`, `look`, `ok`,
+`unknown`) live in their own map, `statuses`, keyed `source:appId`, not as
+a field on the `library.games` rows: changing one row would re-emit the
+whole list and re-run the selection handlers. Findings about this PC never
+count toward a game; they are `pcChecks`, shown once above the library and
+on the System page. A game whose settings could not be read is `unknown`,
+never `ok`, and a log finding older than ProtonShift's last fix to the game
+does not count.
 
 The fix pack (`core/data/fix_pack.json`) is data, not code. Its actions are
 a closed set (set or unset one variable, add one game argument, remove one
@@ -162,10 +207,14 @@ for the bundled pack.
 
 `qml/main.qml` is the application window: it hosts the `Binding`s that drive
 `Theme` from `themeCtl`, an ambient `GlowBackground`, and the navigation. The
-nine pages are grouped by what they act on - Games (`GamesPage`), Tools
-(`ProtonPage`, `GamescopeBuilderPage`), All games (`EnvironmentPage`,
-`MangoHudPage`, `ScopeBuddyPage`), This PC (`DisplayPage`, `SystemPage`,
-`ControllersPage`) - and `SettingsPage` sits in the header. The shared Ps*
+nine pages are grouped by what the user came to do - Fix (`GamesPage`),
+Tune (`ProtonPage`, `GamescopeBuilderPage`, `EnvironmentPage`,
+`MangoHudPage`, `ScopeBuddyPage`), This PC (`DisplayPage`,
+`ControllersPage`, `SystemPage`) - and `SettingsPage` sits in the header.
+The shown order is not the page index order, so Left and Right walk
+`navOrder`, read off the groups. In `GamesPage` the game pane starts with
+the game's health status and the Diagnose button, and the tuning sections
+follow under "Tune this game". The shared Ps*
 controls play interface sounds through the `sounds` controller; a controller
 named like a `Button` property (`display`) must be reached through a page
 property inside button handlers, or the button's own property shadows it.
@@ -209,6 +258,10 @@ runtime:
 - `test_fix_pack.py` and `test_fix_pack_rules.py` - the pack loader against
   [docs/fix-pack.md](docs/fix-pack.md), and a real sample line for every log
   rule plus lines from healthy runs that no rule may match.
+- `test_diagnose_sources.py`, `test_heroic_*.py`, `test_lutris_*.py`,
+  `test_fix_apply_heroic.py`, `test_snapshots.py` and `test_health.py` -
+  Diagnose per launcher, Heroic apply and undo, the snapshot stores and the
+  library health states.
 - `test_input_devices_structs.py` - pins the 64-bit kernel force-feedback ABI
   (`struct ff_effect` layout, `input_event` size) that `input_devices.py`
   packs by hand.

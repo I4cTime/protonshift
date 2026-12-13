@@ -33,7 +33,7 @@ def _game(**fields) -> dict:
         "appId": "", "name": "", "source": "steam", "store": "steam", "storeLabel": "Steam",
         "idLabel": "", "prefixKind": "proton", "installDir": "", "lastPlayed": 0,
         "hasPrefix": False, "installPath": "", "compatdataPath": "", "libraryPath": "",
-        "launchUri": "", "launchOptions": "",
+        "launchUri": "", "launchOptions": "", "platform": "",
     }
     base.update(fields)
     return base
@@ -82,6 +82,7 @@ def _heroic_to_dict(g) -> dict:
         storeLabel=label,
         idLabel=f"{label} · {g.app_id}" + (" · Linux native" if g.is_native else ""),
         prefixKind="none" if g.is_native else "wine",
+        platform=g.platform,
         hasPrefix=bool(prefix),
         installPath=str(g.install_path) if g.install_path else "",
         compatdataPath=prefix,

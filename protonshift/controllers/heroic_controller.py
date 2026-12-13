@@ -19,6 +19,9 @@ class HeroicController(QObject):
     versionsChanged = Signal()
     loadingChanged = Signal()
     statusChanged = Signal()
+    # A toggle or the build was written to this game's GamesConfig (app_id).
+    # app.py rescans the game's health on it.
+    settingsWritten = Signal(str)
 
     _loadResult = Signal(str, "QVariantMap", list)  # app_id, config, versions
     # M7 fix: toggle/version writes report back via queued signals so all
@@ -98,6 +101,12 @@ class HeroicController(QObject):
             on_error=self._workError.emit,
         )
 
+    @Slot(str)
+    def reloadFor(self, app_id: str) -> None:
+        """Re-read the game's config after something else wrote it (a Diagnose fix or its undo)."""
+        if app_id and app_id == self._app_id:
+            self._reload()
+
     @Slot()
     def launch(self) -> None:
         if not self._app_id:
@@ -132,7 +141,6 @@ class HeroicController(QObject):
             "showMangohud": cfg.show_mangohud,
             "useGameMode": cfg.use_game_mode,
             "nvidiaPrime": cfg.nvidia_prime,
-            "otherOptions": cfg.other_options,
         }
         versions = [
             {"name": v.name, "bin": v.bin, "type": v.wine_type}
@@ -165,6 +173,8 @@ class HeroicController(QObject):
         self.loadingChanged.emit()
 
     def _on_toggle(self, app_id: str, key: str, value: bool, ok: bool) -> None:
+        if ok:
+            self.settingsWritten.emit(app_id)
         if app_id != self._app_id:
             return
         if ok:
@@ -176,6 +186,8 @@ class HeroicController(QObject):
         self.statusChanged.emit()
 
     def _on_version(self, app_id: str, ok: bool, name: str) -> None:
+        if ok:
+            self.settingsWritten.emit(app_id)
         if app_id != self._app_id:
             return
         self._status = f"Wine version set to {name}." if ok else "Couldn't set wine version."

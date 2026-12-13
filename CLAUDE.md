@@ -58,8 +58,8 @@ is conventions and constraints only.
   check. Keep it that way.
 - `core/fix_pack.py`'s action limits (`_KEY_RE`, `_ENV_VALUE_RE`,
   `_GAME_ARG_RE`, `_WORD_RE`, the forbidden-variable list) are load-bearing:
-  Diagnose writes a rule's actions into Steam launch options, and Steam hands
-  those to a shell at every launch, so a looser pattern is command injection
+  Diagnose writes a rule's actions into Steam launch options (and Heroic's
+  per-game settings), and Steam hands those to a shell at every launch, so a looser pattern is command injection
   by data file. A pack may only set variables from a short list of name
   families; the user's own fixes may set any variable, and `core/fix_apply`
   writes their values single-quoted and refuses what quoting cannot make
@@ -70,6 +70,16 @@ is conventions and constraints only.
   id becomes a file name. Entries holding a newline or NUL are dropped on
   read as well as refused on write, because Undo writes them into Steam's
   config.
+- `core/heroic_config.py`'s `write_launch_state` checks every value before
+  writing a byte: environment names must match `^[A-Za-z_][A-Za-z0-9_]*$`
+  and appear once, and no text may hold a control character or line break.
+  Heroic starts games without a shell, but a variable or a wrapper still
+  decides what runs. Diagnose's Heroic fixes write only through it.
+- The Heroic snapshot store's id check in `core/snapshots.py`
+  (`_HEROIC_ID_RE`, `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, plus
+  `validate_within`) is the same kind of boundary as the Steam one: the id
+  becomes a file name under `snapshots/heroic/`. Don't loosen it to fit an
+  id; an id that fails gets Copy only, no Apply.
 - If you touch any of these, add/update the corresponding case in
   `tests/test_core_safety.py` (`tests/test_snapshots.py` for the snapshot
   store) in the same change.

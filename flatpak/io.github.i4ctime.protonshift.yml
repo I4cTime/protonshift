@@ -59,6 +59,9 @@ finish-args:
   - --filesystem=~/.var/app/com.valvesoftware.Steam
   - --filesystem=~/.config/heroic
   - --filesystem=~/.var/app/com.heroicgameslauncher.hgl
+  # Flatpak Lutris (library + game settings), read only. `home:ro` does not
+  # reach other apps' folders under ~/.var/app; native Lutris is covered by it.
+  - --filesystem=~/.var/app/net.lutris.Lutris:ro
   # so detected host tools (gamescope, mangohud, protontricks) can be run
   - --talk-name=org.freedesktop.Flatpak
 

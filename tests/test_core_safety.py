@@ -154,17 +154,25 @@ def heroic_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return cfg_dir
 
 
+def _launch_state(app_id: str = "game1", **over: object) -> bool:
+    args: dict = {"env": [("DXVK_HUD", "fps")], "wrappers": [("gamemoderun", "")],
+                  "launcher_args": "--skip", "wine": None}
+    args.update(over)
+    return heroic_config.write_launch_state(app_id, **args)
+
+
 def test_heroic_write_refuses_corrupt_file(heroic_dir: Path) -> None:
     cfg_file = heroic_dir / "game1.json"
     cfg_file.write_text("{ not json !!", encoding="utf-8")
-    assert heroic_config.set_heroic_launch_options("game1", "PROTON_LOG=1 %command%") is False
+    assert _launch_state() is False
     assert cfg_file.read_text(encoding="utf-8") == "{ not json !!"  # untouched
 
 
 def test_heroic_write_refuses_non_dict_top_level(heroic_dir: Path) -> None:
     cfg_file = heroic_dir / "game1.json"
     cfg_file.write_text("[1, 2, 3]", encoding="utf-8")
-    assert heroic_config.set_heroic_launch_options("game1", "x") is False
+    assert _launch_state() is False
+    assert cfg_file.read_text(encoding="utf-8") == "[1, 2, 3]"
 
 
 def test_heroic_write_preserves_other_settings(heroic_dir: Path) -> None:
@@ -173,12 +181,54 @@ def test_heroic_write_preserves_other_settings(heroic_dir: Path) -> None:
         json.dumps({"game1": {"winePrefix": "/p", "enableEsync": True}, "version": "v0"}),
         encoding="utf-8",
     )
-    assert heroic_config.set_heroic_launch_options("game1", "opts")
+    assert _launch_state()
     data = json.loads(cfg_file.read_text(encoding="utf-8"))
     assert data["game1"]["winePrefix"] == "/p"
     assert data["game1"]["enableEsync"] is True
-    assert data["game1"]["otherOptions"] == "opts"
+    assert data["game1"]["enviromentOptions"] == [{"key": "DXVK_HUD", "value": "fps"}]
     assert data["version"] == "v0"
+
+
+# The Heroic launch writer is a boundary like scb.conf's key check: environment
+# names and wrapper programs decide what runs when the game starts, so a bad
+# value is refused before a byte is written.
+@pytest.mark.parametrize("over", [
+    {"env": [("1BAD", "x")]},
+    {"env": [("BAD-NAME", "x")]},
+    {"env": [("A B", "x")]},
+    {"env": [("", "x")]},
+    {"env": [("LD_PRELOAD;rm", "x")]},
+    {"env": [("A", "1"), ("A", "2")]},
+    {"env": [("A", "x\ny")]},
+    {"env": [("A", "x\x00y")]},
+    {"env": [("A", "x\ry")]},
+    {"env": [("A", "x\u2028y")]},
+    {"env": [("A", "x\x1by")]},
+    {"env": [("A", 5)]},
+    {"wrappers": [("gamemoderun\n", "")]},
+    {"wrappers": [("strace", "-f\x00")]},
+    {"wrappers": [("strace", "a\tb")]},
+    {"launcher_args": "--a\n--b"},
+    {"wine": ("GE", "/p/proton\n", "proton")},
+    {"wine": ("GE", "/p/proton", "shell")},
+    {"wine": ("GE", "", "proton")},
+    {"wine": ("GE", "/p/proton")},
+    {"wine": {"name": "GE", "bin": "/p", "type": "proton"}},
+    {"wine": ("GE\x7f", "/p/proton", "proton")},
+])
+def test_heroic_launch_writer_rejects_before_writing(heroic_dir: Path, over: dict) -> None:
+    cfg_file = heroic_dir / "game1.json"
+    before = json.dumps({"game1": {"launcherArgs": "keep"}, "version": "v0"})
+    cfg_file.write_text(before, encoding="utf-8")
+    with pytest.raises(ValueError):
+        _launch_state(**over)
+    assert cfg_file.read_text(encoding="utf-8") == before
+
+
+def test_heroic_launch_writer_rejects_without_creating_a_file(heroic_dir: Path) -> None:
+    with pytest.raises(ValueError):
+        _launch_state("game2", env=[("1BAD", "x")])
+    assert not (heroic_dir / "game2.json").exists()
 
 
 def test_heroic_read_non_dict_app_slot(heroic_dir: Path) -> None:
@@ -425,6 +475,39 @@ def test_fix_pack_env_in_the_families_is_accepted(key: str) -> None:
     assert action == Action("env", key=key, value="1")
 
 
+def _heroic_rule(match: dict, *actions: dict) -> dict:
+    raw = _pack_rule(*actions)
+    raw["match"] = match
+    return raw
+
+
+# On a plain Wine build a PROTON_ variable does nothing; a Heroic rule that
+# sets one must be limited to Proton builds, or it offers a fix that changes
+# nothing.
+@pytest.mark.parametrize("when", [None, {"runner": ["wine"]}, {"runner": ["proton", "wine"]}])
+def test_fix_pack_heroic_proton_variable_needs_proton_runner(when: dict | None) -> None:
+    match: dict = {"launchers": ["steam", "heroic"], "log": [r"wine: could not load kernel32\.dll"]}
+    if when is not None:
+        match["when"] = when
+    with pytest.raises(PackError, match="runner"):
+        parse_rule(_heroic_rule(match, {"type": "env", "key": "PROTON_ENABLE_NVAPI", "value": "1"}))
+    match["when"] = {"runner": ["proton"]}
+    parsed = parse_rule(_heroic_rule(match, {"type": "env", "key": "PROTON_ENABLE_NVAPI", "value": "1"}))
+    assert parsed.when.runner == ("proton",)
+
+
+# A GOG id can be the same number as a Steam App ID and mean another game, so
+# a per-game rule must never reach a Heroic game.
+@pytest.mark.parametrize("launchers", [["heroic"], ["steam", "heroic"]])
+def test_fix_pack_app_ids_never_reach_heroic(launchers: list) -> None:
+    raw = _heroic_rule(
+        {"launchers": launchers, "app_ids": ["1091500"], "log": [r"wine: could not load kernel32\.dll"]},
+        {"type": "env", "key": "WINE_CPU_TOPOLOGY", "value": "4:0,1,2,3"},
+    )
+    with pytest.raises(PackError, match="app_ids"):
+        parse_rule(raw)
+
+
 def test_engine_logging_row_still_plans() -> None:
     change = plan([Action("env", "PROTON_LOG", "1")], GameState("", ""))
     assert change.blocked == "" and change.after.launch_options == "PROTON_LOG=1 %command%"
@@ -459,3 +542,22 @@ def test_user_env_value_that_quoting_cannot_hold_is_refused(value: str) -> None:
     change = plan([Action("env", key="KEY", value=value)], GameState("%command%", ""), user=True)
     assert change.blocked
     assert change.after.launch_options == "%command%"
+
+
+# --------------------------------------------------------------------------- #
+# Heroic snapshot ids: the id becomes a file name, like the shader cache's app id
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("bad_id", ["..", "a/b", ".hidden", "", "a" * 129, "a\x00b", "../../etc/passwd"])
+def test_heroic_snapshot_rejects_bad_id(bad_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from protonshift.core import snapshots
+    from protonshift.core.snapshots import HeroicState
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    state = HeroicState((), (), "", None)
+    assert not snapshots.heroic_id_ok(bad_id)
+    with pytest.raises(ValueError):
+        snapshots.record_heroic(bad_id, "label", "finding", state, HeroicState((), (), "-x", None))
+    assert snapshots.heroic_history(bad_id) == []
+    # nothing was created anywhere under the home folder
+    assert not (tmp_path / ".config").exists()

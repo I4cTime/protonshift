@@ -18,15 +18,25 @@ The disk part keeps three promises:
 
 Paths are passed in, never looked up here, so tests run against VDF files in a
 temporary folder.
+
+A Heroic game has a second backend beside the Steam one, with the same
+promises: :func:`plan_heroic` (pure), :func:`apply_heroic` and
+:func:`undo_latest_heroic`. Its state is a :class:`HeroicState` (the game's
+environment list, wrapper list, launcher arguments and own build), read with
+``heroic_config.read_launch_settings`` and written only through
+``heroic_config.write_launch_state``, which checks every value before it
+writes a byte. Where each action lands is the contract's table "Where an
+action lands" (``docs/fix-pack.md``). Lutris games are never written.
 """
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import snapshots
+from . import heroic_config, snapshots
 from .compat_tool import read_compat_tool, set_compat_tool
 from .fix_pack import (
     _ENV_VALUE_RE,
@@ -48,7 +58,7 @@ from .launch_merge import (
     single_command,
     unset_env,
 )
-from .snapshots import GameState, Snapshot
+from .snapshots import GameState, HeroicSnapshot, HeroicState, Snapshot
 from .vdf_config import read_launch_options, set_launch_options
 
 _BAD_CHARS = ("\n", "\r", "\x00")
@@ -81,14 +91,25 @@ _UNREADABLE = "Steam's settings for this game could not be read, so nothing was 
 
 @dataclass(frozen=True)
 class Change:
-    before: GameState
-    after: GameState
+    before: GameState | HeroicState
+    after: GameState | HeroicState
     manual: tuple[str, ...]  # instructions from manual actions, in order
     blocked: str  # "" or a plain reason why this cannot be applied automatically
 
     @property
     def changed(self) -> bool:
         return self.after != self.before
+
+    @property
+    def rows(self) -> tuple[tuple[str, str, str], ...]:
+        """``(label, before, after)`` per setting that changes, as plain text a player can read.
+
+        Steam: "Launch options", "Proton build". Heroic: "Environment",
+        "Wrappers", "Game arguments", "Wine or Proton build". Only rows whose
+        before and after differ, so a plan that changes nothing has none. The
+        preview shows exactly these.
+        """
+        return display_rows(self.before, self.after)
 
 
 @dataclass(frozen=True)
@@ -211,6 +232,164 @@ def plan(actions: Sequence[Action], state: GameState, *, user: bool = False) -> 
         blocked = _LINE_BREAK
     after = state if blocked else GameState(launch_options=text, compat_tool=tool)
     return Change(before=state, after=after, manual=tuple(manual), blocked=blocked)
+
+
+# --------------------------------------------------------------------------- #
+# display
+# --------------------------------------------------------------------------- #
+
+STEAM_DEFAULT_LABEL = "Steam's default"
+HEROIC_DEFAULT_LABEL = "Heroic's default"
+
+
+def _words_text(words: Sequence[str]) -> str:
+    return "  ".join(w for w in words if w)
+
+
+def _env_text(env: Sequence[tuple[str, str]]) -> str:
+    return _words_text([f"{k}={v}" for k, v in env])
+
+
+def _wrappers_text(wrappers: Sequence[tuple[str, str]]) -> str:
+    return _words_text([f"{exe} {args}".strip() for exe, args in wrappers])
+
+
+def _wine_text(wine: heroic_config.HeroicWine | None) -> str:
+    if wine is None:
+        return HEROIC_DEFAULT_LABEL
+    return wine.name or wine.bin
+
+
+def display_rows(before: GameState | HeroicState, after: GameState | HeroicState) -> tuple[tuple[str, str, str], ...]:
+    """The rows :attr:`Change.rows` describes, for any pair of states of one kind: only those that differ."""
+    rows: list[tuple[str, str, str]] = []
+    if isinstance(before, HeroicState) and isinstance(after, HeroicState):
+        if before.env != after.env:
+            rows.append(("Environment", _env_text(before.env), _env_text(after.env)))
+        if before.wrappers != after.wrappers:
+            rows.append(("Wrappers", _wrappers_text(before.wrappers), _wrappers_text(after.wrappers)))
+        if before.launcher_args != after.launcher_args:
+            rows.append(("Game arguments", before.launcher_args.strip(), after.launcher_args.strip()))
+        if before.wine != after.wine:
+            rows.append(("Wine or Proton build", _wine_text(before.wine), _wine_text(after.wine)))
+    elif isinstance(before, GameState) and isinstance(after, GameState):
+        if before.launch_options != after.launch_options:
+            rows.append(("Launch options", before.launch_options, after.launch_options))
+        if before.compat_tool != after.compat_tool:
+            rows.append(("Proton build", before.compat_tool or STEAM_DEFAULT_LABEL,
+                         after.compat_tool or STEAM_DEFAULT_LABEL))
+    return tuple(rows)
+
+
+# --------------------------------------------------------------------------- #
+# planning for a Heroic game
+# --------------------------------------------------------------------------- #
+
+_HEROIC_STEAM_ONLY = "This change is for Steam's launch options and does not apply to a Heroic game."
+_HEROIC_ARGS_UNREADABLE = (
+    "The game's arguments in Heroic have a quote that is not closed, so ProtonShift cannot tell where one "
+    "argument ends. Add the switch by hand in Heroic if you want it."
+)
+_HEROIC_ENV_TWICE = (
+    "The game's environment list in Heroic names {key} twice, which ProtonShift will not guess its way "
+    "around. Remove one of them in Heroic first."
+)
+_HEROIC_STEAM_ACTIONS = frozenset({"single_command", "add_command", "user_snippet"})
+_HEROIC_VALUE_REFUSED = (
+    "The value has characters ProtonShift will not write into the game's settings for you, "
+    "so add it by hand in Heroic if you want it."
+)
+
+
+def _heroic_step(action: Action, state: HeroicState) -> tuple[HeroicState, str]:
+    """``(new_state, refusal)`` for one action on a Heroic game."""
+    kind = action.type
+    if kind in ("env", "unset_env"):
+        problem = _key_problem(action.key, setting=kind == "env", user=False)
+        if problem:
+            return state, problem
+        if kind == "unset_env":
+            return HeroicState(tuple(p for p in state.env if p[0] != action.key), state.wrappers,
+                               state.launcher_args, state.wine), ""
+        problem = _value_problem(action.value, user=False)
+        if problem:
+            return state, problem
+        if any(k == action.key for k, _ in state.env):
+            env = tuple((k, action.value if k == action.key else v) for k, v in state.env)
+        else:
+            env = (*state.env, (action.key, action.value))
+        return HeroicState(env, state.wrappers, state.launcher_args, state.wine), ""
+    if kind == "game_arg":
+        if not isinstance(action.value, str) or not _GAME_ARG_RE.fullmatch(action.value):
+            return state, _VALUE_REFUSED
+        try:
+            words = shlex.split(state.launcher_args)
+        except ValueError:
+            return state, _HEROIC_ARGS_UNREADABLE
+        if action.value in words:
+            return state, ""
+        args = f"{state.launcher_args.rstrip()} {action.value}".strip()
+        return HeroicState(state.env, state.wrappers, args, state.wine), ""
+    if kind == "remove_word":
+        if not isinstance(action.value, str) or not _WORD_RE.fullmatch(action.value):
+            return state, _VALUE_REFUSED
+        kept = tuple(w for w in state.wrappers if w[0].strip().rsplit("/", 1)[-1] != action.value)
+        return HeroicState(state.env, kept, state.launcher_args, state.wine), ""
+    if kind == "default_proton":
+        return HeroicState(state.env, state.wrappers, state.launcher_args, None), ""
+    if kind in _HEROIC_STEAM_ACTIONS:
+        return state, _HEROIC_STEAM_ONLY
+    return state, _UNKNOWN_ACTION
+
+
+def _has_bad_chars(state: HeroicState) -> bool:
+    texts = [state.launcher_args, *(t for pair in (*state.env, *state.wrappers) for t in pair)]
+    return any(ch in t for t in texts for ch in _BAD_CHARS)
+
+
+def plan_heroic(actions: Sequence[Action], state: HeroicState) -> Change:
+    """What ``actions`` would do to a Heroic game's ``state``. Pure: nothing is read or written.
+
+    Held to the fix pack's limits whatever produced the actions (there are no
+    user fixes for Heroic games). A blocked plan changes nothing and still
+    lists every manual instruction. An action that would change nothing adds
+    nothing, so a plan of only such actions is not ``changed``.
+    """
+    current = state
+    manual: list[str] = []
+    blocked = ""
+    keys = [k for k, _ in state.env]
+    twice = next((k for k in keys if keys.count(k) > 1), None)
+    for action in actions:
+        if action.type == "manual":
+            manual.append(action.text)
+            continue
+        if blocked:
+            continue
+        if action.type in ("env", "unset_env") and twice is not None:
+            # write_launch_state refuses a list naming a variable twice; say so up front.
+            blocked = _HEROIC_ENV_TWICE.format(key=twice)
+            continue
+        if any(ch in str(action.value) + str(action.key) for ch in _BAD_CHARS):
+            blocked = _VALUE_REFUSED
+            continue
+        current, blocked = _heroic_step(action, current)
+    if blocked == _VALUE_REFUSED:
+        blocked = _HEROIC_VALUE_REFUSED
+    if not blocked and current != state and _has_bad_chars(current):
+        blocked = "The game's settings in Heroic hold a line break, which ProtonShift will not write back."
+    after = state if blocked else current
+    return Change(before=state, after=after, manual=tuple(manual), blocked=blocked)
+
+
+def plan_for(actions: Sequence[Action], state: GameState | HeroicState, *, user: bool = False) -> Change:
+    """:func:`plan` or :func:`plan_heroic`, by the kind of ``state``."""
+    if isinstance(state, HeroicState):
+        if user:
+            return Change(state, state, tuple(a.text for a in actions if a.type == "manual"),
+                          "Your own fixes are for Steam games only.")
+        return plan_heroic(actions, state)
+    return plan(actions, state, user=user)
 
 
 # --------------------------------------------------------------------------- #
@@ -420,3 +599,195 @@ def undo_latest(
 def undo_available(app_id: str) -> Snapshot | None:
     """The fix Undo would take back, or None when there is none."""
     return snapshots.latest(app_id)
+
+
+# --------------------------------------------------------------------------- #
+# Heroic: disk
+# --------------------------------------------------------------------------- #
+
+_HEROIC_UNREADABLE = "Heroic's settings for this game could not be read, so nothing was changed."
+_HEROIC_BAD_ID = (
+    "ProtonShift cannot keep a way to undo changes for this game's id, so it does not change its settings. "
+    "Copy the change and make it in Heroic instead."
+)
+_HEROIC_NOT_WRITTEN = "Heroic's settings file for this game could not be written, so {unchanged}."
+_HEROIC_REFUSED = "Heroic's settings for this game hold something ProtonShift will not write back, so {unchanged}."
+
+Reader = Callable[[str], "HeroicState | None"]
+Writer = Callable[..., bool]
+
+
+def heroic_state(settings: heroic_config.HeroicLaunchSettings | None) -> HeroicState | None:
+    """The part of a Heroic game's settings a fix may change, or None when it is not known.
+
+    None too when the game's own block holds an empty build (``{}``): writing
+    it back would remove it, which is not the same setting.
+    """
+    if settings is None:
+        return None
+    if settings.own_wine and settings.wine is None:
+        return None
+    return HeroicState(
+        env=tuple(settings.env),
+        wrappers=tuple(settings.wrappers),
+        launcher_args=settings.launcher_args,
+        wine=settings.wine if settings.own_wine else None,
+    )
+
+
+def read_heroic_state(app_id: str) -> HeroicState | None:
+    """The Heroic game's state as it is on disk now, or None when it cannot be read."""
+    try:
+        return heroic_state(heroic_config.read_launch_settings(app_id))
+    except Exception:  # noqa: BLE001 - an unreadable file is an answer, not a crash
+        return None
+
+
+def heroic_parts(a: HeroicState | None, b: HeroicState) -> tuple[str, ...]:
+    """The parts of the settings that differ between ``a`` and ``b`` (all of them when ``a`` is unknown).
+
+    Names as ``heroic_config.LAUNCH_PARTS`` has them. Only these are written,
+    so a setting the game inherits from Heroic's defaults is not turned into
+    the game's own copy.
+    """
+    names = ("env", "wrappers", "launcher_args", "wine")
+    if a is None:
+        return names
+    return tuple(n for n in names if getattr(a, n) != getattr(b, n))
+
+
+def _heroic_write(app_id: str, target: HeroicState, *, unchanged: str, write: Writer,
+                  parts: Sequence[str]) -> str:
+    """Write the ``parts`` of ``target``. ``""`` on success, else a sentence for the user."""
+    if not parts:
+        return ""
+    try:
+        ok = write(app_id, env=target.env, wrappers=target.wrappers, launcher_args=target.launcher_args,
+                   wine=target.wine, parts=tuple(parts))
+    except ValueError:
+        return _HEROIC_REFUSED.format(unchanged=unchanged)
+    except Exception:  # noqa: BLE001 - a write that raised did not happen as far as the caller knows
+        ok = False
+    return "" if ok else _HEROIC_NOT_WRITTEN.format(unchanged=unchanged)
+
+
+def apply_heroic(
+    app_id: str,
+    change: Change,
+    *,
+    label: str,
+    finding_id: str,
+    read: Reader = read_heroic_state,
+    write: Writer = heroic_config.write_launch_state,
+) -> ApplyResult:
+    """Write ``change.after`` to a Heroic game's settings, after saving a snapshot to undo it.
+
+    Only the parts that differ between ``before`` and ``after`` are written
+    (a rollback or an Undo: those that differ between the file and what they
+    put back); the read-back still compares the whole state.
+    The same order and guarantees as :func:`apply_change`: the state is read
+    again and a plan made from older settings is refused (``conflict``); the
+    snapshot is saved before anything is written; the file is read back and
+    must equal ``after``. When it does not, ``before`` is written back, and
+    the snapshot is dropped only when the file then reads as ``before``.
+    ``launch_changed`` is True when the settings on disk moved at all.
+    """
+    if change.blocked:
+        return ApplyResult(False, change.blocked, "", None)
+    before, after = change.before, change.after
+    if not (isinstance(before, HeroicState) and isinstance(after, HeroicState)):
+        return ApplyResult(False, _UNKNOWN_ACTION, "", None)
+    if not change.changed:
+        return ApplyResult(False, "This fix would not change anything.", "", None)
+    if not snapshots.heroic_id_ok(app_id):
+        return ApplyResult(False, _HEROIC_BAD_ID, "", None)
+    current = read(app_id)
+    if current is None:
+        return ApplyResult(False, _HEROIC_UNREADABLE, "", None)
+    if current != before:
+        return ApplyResult(False, _STATE_MOVED, "", current, conflict=True)
+    try:
+        snap = snapshots.record_heroic(app_id, label, finding_id, before, after)
+    except (OSError, ValueError):
+        return ApplyResult(
+            False, "ProtonShift could not save a way to undo this fix, so nothing was changed.", "", current,
+        )
+
+    failure = _heroic_write(app_id, after, unchanged="nothing was changed", write=write,
+                            parts=heroic_parts(before, after))
+    now = read(app_id)
+    if not failure and now == after:
+        return ApplyResult(True, "The fix was applied. You can undo it from Diagnose.", snap.id, now,
+                           launch_changed=True)
+    if now != before:
+        # Put the old settings back: a fix that did not land as planned is not kept.
+        undo_parts = heroic_parts(now, before) if now is not None else heroic_parts(after, before)
+        _heroic_write(app_id, before, unchanged="nothing was changed", write=write, parts=undo_parts)
+        now = read(app_id)
+    if now == before:
+        snapshots.drop_heroic(app_id, snap.id)
+        message = failure or ("The fix was written, but Heroic's settings did not read back as planned, so "
+                              "the old settings were put back. Close Heroic and run Diagnose again.")
+        return ApplyResult(False, message, "", now, launch_changed=False)
+    # The snapshot is the only record of the settings before the fix, so it stays.
+    return ApplyResult(
+        False,
+        "Heroic's settings for this game could not be put back as they were. "
+        "Close Heroic, then use Undo in Diagnose.",
+        snap.id, now, launch_changed=True,
+    )
+
+
+def undo_latest_heroic(
+    app_id: str,
+    *,
+    force: bool = False,
+    read: Reader = read_heroic_state,
+    write: Writer = heroic_config.write_launch_state,
+) -> ApplyResult:
+    """Put back a Heroic game's settings from before the latest fix, then forget that fix.
+
+    When the settings are not as the fix left them, Undo would overwrite
+    later changes, so it refuses with ``conflict`` unless ``force``. The
+    snapshot is dropped only when the settings read back as before the fix.
+    """
+    snap = snapshots.heroic_latest(app_id)
+    if snap is None:
+        return ApplyResult(False, "There is no fix to undo for this game.", "", None)
+    current = read(app_id)
+    if current is None:
+        return ApplyResult(False, "Heroic's settings for this game could not be read, so the fix is still in place.",
+                           snap.id, None)
+    if current == snap.before:
+        snapshots.drop_heroic(app_id, snap.id)
+        return ApplyResult(
+            True, "The settings were already back to how they were before the fix.", snap.id, current,
+        )
+    if not force and current != snap.after:
+        rows = [r for r in display_rows(current, snap.before) if r[1] != r[2]]
+        detail = " ".join(f"{label} is now {_shown(now)}; before the fix it was {_shown(old)}."
+                          for label, now, old in rows)
+        return ApplyResult(
+            False,
+            "The settings were changed after the fix was applied, so Undo would overwrite those changes. "
+            + detail,
+            snap.id, current, conflict=True,
+        )
+    failure = _heroic_write(app_id, snap.before, unchanged="the fix is still in place", write=write,
+                            parts=heroic_parts(current, snap.before))
+    now = read(app_id)
+    if now == snap.before:
+        snapshots.drop_heroic(app_id, snap.id)
+        return ApplyResult(True, "The fix was undone.", snap.id, now, launch_changed=True)
+    if failure:
+        return ApplyResult(False, failure, snap.id, now, launch_changed=now != current)
+    return ApplyResult(
+        False,
+        "The old settings were written, but Heroic's settings do not show them now. Close Heroic and try Undo again.",
+        snap.id, now, launch_changed=now != current,
+    )
+
+
+def undo_available_heroic(app_id: str) -> HeroicSnapshot | None:
+    """The Heroic fix Undo would take back, or None when there is none."""
+    return snapshots.heroic_latest(app_id)

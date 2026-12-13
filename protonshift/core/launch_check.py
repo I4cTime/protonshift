@@ -169,6 +169,40 @@ def check_launch_options(text: str, tool_exists: Callable[[str], bool]) -> list[
     return out
 
 
+def _exists_state(path: Path) -> bool | None:
+    try:
+        return path.exists()
+    except (OSError, ValueError):
+        return None
+
+
+def _start_in_findings(folder: Path | None, path_state: Callable[[Path], bool | None]) -> list[dict[str, Any]]:
+    """The Start In folder of a Non-Steam shortcut."""
+    if folder is None:
+        return [finding(
+            "info", "Could not check the Start In folder",
+            "The shortcut has no Start In folder set, or ProtonShift cannot see it, so it cannot tell "
+            "whether the program's files are there.",
+            id="install-unchecked",
+        )]
+    state = path_state(folder)
+    if state is None:
+        return [finding(
+            "info", "Could not check the Start In folder",
+            f"ProtonShift cannot see {folder} from where it runs, so it cannot tell whether "
+            "the program's files are there.",
+            id="install-unchecked",
+        )]
+    if not state:
+        return [finding(
+            "error", "The Start In folder is missing", str(folder),
+            "Open the shortcut's properties in Steam and set Start In to a folder that exists, "
+            "usually the folder the program is in.",
+            id="install-missing",
+        )]
+    return [finding("ok", "Start In folder is present", str(folder), id="install-ok")]
+
+
 def check_launch(
     *,
     launch_options: str,
@@ -180,12 +214,23 @@ def check_launch(
     installed_app_ids: Iterable[str],
     tool_exists: Callable[[str], bool],
     protondb_tier: str = "",
+    shortcut: bool = False,
+    path_state: Callable[[Path], bool | None] | None = None,
 ) -> list[dict[str, Any]]:
-    """All findings for one Steam game, most serious first."""
+    """All findings for one Steam game, most serious first.
+
+    ``shortcut`` is True for a Non-Steam shortcut, whose "install folder" is
+    its Start In folder: one that is not set or not visible is "could not
+    check", never missing, and a missing one gets advice about the shortcut,
+    not about verifying game files. ``path_state`` (three-state, as in the
+    launcher checks) tests that folder; it defaults to the path as given.
+    """
     out: list[dict[str, Any]] = []
 
     # --- the game's files ---
-    if install_path is None or not install_path.is_dir():
+    if shortcut:
+        out.extend(_start_in_findings(install_path, path_state or _exists_state))
+    elif install_path is None or not install_path.is_dir():
         out.append(finding(
             "error", "The install folder is missing",
             str(install_path) if install_path else "Steam lists the game, but its folder isn't on disk.",
