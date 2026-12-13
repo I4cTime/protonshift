@@ -50,6 +50,7 @@ PsDialog {
     readonly property string readOnlyReason: dlg.current ? dlg.controller.readOnlyReason : ""
     readonly property var preview: dlg.ready ? dlg.controller.preview : ({})
     // never asked whether ProtonShift may get new fixes on its own
+    property bool packStale: false         // a new pack arrived and the list is not remade yet
     readonly property bool askUpdates: dlg.packUpdates !== null && dlg.packUpdates.choice === "unset"
     // a result sound for a run the user started (not the re-run after a fix)
     property bool announce: false
@@ -97,6 +98,15 @@ PsDialog {
         if (!dlg.ready || dlg.gameId.length === 0)
             return
         dlg.announce = true
+        dlg.packStale = false   // this run reads the pack in use now
+        dlg.controller.run(dlg.game, dlg.protondbTier)
+    }
+    function rerunForPack() {
+        if (!dlg.packStale || !dlg.opened || !dlg.ready || dlg.gameId.length === 0)
+            return
+        if (dlg.busy || dlg.preview.findingId)
+            return
+        dlg.packStale = false
         dlg.controller.run(dlg.game, dlg.protondbTier)
     }
     function launcherWarning() {
@@ -114,7 +124,10 @@ PsDialog {
     // another game selected while open: diagnose that one, never show the old list
     onGameIdChanged: if (dlg.opened) { dlg.showOk = false; dlg.runDiagnosis() }
     onSourceChanged: if (dlg.opened) { dlg.showOk = false; dlg.runDiagnosis() }
-    onClosed: if (dlg.ready) dlg.controller.clearPreview()
+    onClosed: {
+        dlg.packStale = false
+        if (dlg.ready) dlg.controller.clearPreview()
+    }
 
     Connections {
         target: dlg.controller
@@ -131,14 +144,18 @@ PsDialog {
         }
     }
     // A newer pack (or the built-in one again): the list on screen came from
-    // the old one, so it is made again, unless the user is looking at a fix.
+    // the old one, so it is made again. A diagnosis still running is started
+    // over (it may have read the old pack). While the user is looking at a
+    // fix or one is being applied, it waits until that is over.
     Connections {
         target: dlg.packUpdates
         function onPackChanged() {
-            if (dlg.opened && !dlg.running && !dlg.busy && !dlg.preview.findingId && dlg.gameId.length > 0)
-                dlg.controller.run(dlg.game, dlg.protondbTier)
+            dlg.packStale = true
+            dlg.rerunForPack()
         }
     }
+    onBusyChanged: Qt.callLater(dlg.rerunForPack)
+    onPreviewChanged: Qt.callLater(dlg.rerunForPack)
 
     // A one-line notice with a tone. Used for the "before you start" banners.
     component Banner: Rectangle {
