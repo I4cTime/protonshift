@@ -87,6 +87,13 @@ keeps no log of a game's last run. Diagnose reads files and settings only
 and never starts the game. The rule format is in
 [docs/fix-pack.md](docs/fix-pack.md).
 
+New rules can arrive without an app update. The first time Diagnose opens it
+asks once whether to get new fixes automatically; after a yes ProtonShift
+checks GitHub at most once a day, otherwise only when you press "Check now"
+in Settings, Fixes. A check downloads one file and sends nothing about your
+games or PC, and a downloaded pack is held to the same limits as the
+built-in one ("Back to the built-in fixes" drops it).
+
 ### Library health
 
 After the library loads, every game is checked in the background, from its

@@ -49,8 +49,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for a Lutris game says what to change in Lutris. Lutris keeps no log of a
   game's last run, so Lutris games get no log findings, and a Lutris game run
   by something other than Wine or native Linux (an emulator, for example) is
-  reported as not covered, never as fine. The rule pack does not update by
-  itself yet; new rules arrive with app updates.
+  reported as not covered, never as fine.
+- **New fixes without an app update.** The first time Diagnose opens it
+  asks once: "Get new fixes automatically?". Until you answer, and after a
+  No, ProtonShift only looks for new fixes when you press "Check now" in
+  Settings; after a Yes it looks at most once a day. A check downloads one
+  file from the ProtonShift repository on GitHub and sends the app's name
+  and version, nothing about your games or PC. A downloaded pack is held to
+  every limit the built-in one is, is used only when it is newer than the
+  pack in use, and each finding that comes from one of its rules is tagged
+  with the pack's revision. The new Fixes card in Settings shows which pack is in
+  use and its revision, the switch, "Check now", the result of the last
+  check, and "Back to the built-in fixes", which deletes the downloaded
+  pack.
+- **Contributing a fix.** A "Report a fix" issue form, a guide in
+  [docs/adding-a-fix.md](docs/adding-a-fix.md), and a check command,
+  `python -m protonshift.core.fix_pack_check`. CI fails a change to the pack
+  that does not raise its revision.
 - **Library health.** After the library loads, every game is checked in the
   background, from its settings and logs only; nothing is started. A game
   that will not start gets a red mark, one that is worth a look an amber
@@ -79,6 +94,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A rule in the pack names the launchers it applies to and can depend on
   whether the game runs on Proton or Wine. The format is in
   [docs/fix-pack.md](docs/fix-pack.md).
+- A rule's source link, which opens in your browser, may only point at the
+  sites rules are drawn from (GitHub, WineHQ, the freedesktop and SteamOS
+  GitLab, Steam's help pages, the Arch wiki and the Bazzite docs), and a
+  rule's title, cause and instructions may not contain a web address. This
+  holds for the built-in pack and for a downloaded one.
 
 ### Removed
 - **The 14 built-in known fixes**, because on checking, none was both
