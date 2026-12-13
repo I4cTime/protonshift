@@ -21,8 +21,11 @@ from protonshift.core import fix_pack
 from protonshift.core import fix_pack_updates as fpu
 from protonshift.core.fix_pack_updates import FetchError
 
-NEWER = "2026.12.1"
 BUNDLED = fix_pack.load_bundled_pack().revision
+# Every revision below is built from the bundled one, so raising it never breaks a test.
+YEAR = fix_pack.revision_key(BUNDLED)[0]
+OLDER = f"{YEAR - 1}.12.30"
+NEWER = f"{YEAR + 1}.01.1"
 
 
 def good_rule(rule_id: str = "sample-rule", **over: Any) -> dict[str, Any]:
@@ -104,7 +107,7 @@ def test_a_bad_rule_among_good_ones_is_skipped_not_fatal(home: Path) -> None:
     assert fpu.status().skipped == 1
 
 
-@pytest.mark.parametrize("revision", [BUNDLED, "2026.11.1", "2025.12.30"])
+@pytest.mark.parametrize("revision", [BUNDLED, OLDER, f"{YEAR - 2}.01.1"])
 def test_an_equal_or_older_pack_is_current_not_an_error(home: Path, revision: str) -> None:
     result = run_check(as_bytes(pack_dict(revision=revision)))
     assert result.outcome == "current" and result.revision == BUNDLED
@@ -113,12 +116,13 @@ def test_an_equal_or_older_pack_is_current_not_an_error(home: Path, revision: st
 
 
 def test_a_pack_not_higher_than_the_last_download_is_current(home: Path) -> None:
-    assert run_check(as_bytes(pack_dict(revision="2026.12.10"))).outcome == "updated"
-    for revision in ("2026.12.10", "2026.12.2"):
+    ten = f"{YEAR + 1}.12.10"
+    assert run_check(as_bytes(pack_dict(revision=ten))).outcome == "updated"
+    for revision in (ten, f"{YEAR + 1}.12.2"):
         result = run_check(as_bytes(pack_dict(revision=revision)))
-        assert result.outcome == "current" and result.revision == "2026.12.10"
-    assert json.loads(stored(home).read_text())["revision"] == "2026.12.10"
-    assert run_check(as_bytes(pack_dict(revision="2027.01.1"))).outcome == "updated"
+        assert result.outcome == "current" and result.revision == ten
+    assert json.loads(stored(home).read_text())["revision"] == ten
+    assert run_check(as_bytes(pack_dict(revision=f"{YEAR + 2}.01.1"))).outcome == "updated"
 
 
 @pytest.mark.parametrize(
@@ -133,12 +137,14 @@ def test_a_pack_not_higher_than_the_last_download_is_current(home: Path) -> None
         as_bytes(pack_dict(version=fix_pack.PACK_VERSION - 1)),
         as_bytes(pack_dict(revision="soon")),
         as_bytes(pack_dict(extra="key")),
-        b'{"format": "protonshift-fix-pack", "version": 2, "version": 2, "revision": "2026.12.1", "rules": []}',
+        as_bytes(pack_dict(revision=f"{YEAR + 1}.01.12345")),
+        as_bytes(pack_dict(revision=f"{YEAR + 1}.01." + "9" * 5000)),
+        b'{"format": "protonshift-fix-pack", "version": 2, "version": 2, "revision": "2099.01.1", "rules": []}',
         as_bytes(pack_dict(good_rule(source="https://example.org/x"))),
         as_bytes(pack_dict()) + b" " * (fix_pack.MAX_PACK_BYTES + 1),
     ],
     ids=["bad-json", "not-utf8", "not-object", "empty", "format", "higher-version", "lower-version",
-         "bad-revision", "unknown-key", "duplicate-key", "no-rule-loads", "oversize"],
+         "bad-revision", "unknown-key", "five-digit-n", "huge-n", "duplicate-key", "no-rule-loads", "oversize"],
 )
 def test_a_pack_this_app_cannot_use_is_refused(home: Path, body: bytes) -> None:
     result = run_check(body)
@@ -149,7 +155,7 @@ def test_a_pack_this_app_cannot_use_is_refused(home: Path, body: bytes) -> None:
 
 
 def test_a_pack_with_no_rule_is_refused_whatever_its_revision(home: Path) -> None:
-    result = run_check(as_bytes(pack_dict(revision="2030.01.1", rules=[])))
+    result = run_check(as_bytes(pack_dict(revision=NEWER, rules=[])))
     assert result.outcome == "refused" and not stored(home).exists()
 
 
@@ -162,7 +168,7 @@ def test_a_failed_fetch_is_a_failed_check(home: Path) -> None:
 def test_every_outcome_is_recorded(home: Path) -> None:
     run_check(error="offline", now=100.0)
     assert (fpu.status().last_outcome, fpu.status().last_check) == ("failed", 100.0)
-    run_check(as_bytes(pack_dict(revision="2026.11.1")), now=200.0)
+    run_check(as_bytes(pack_dict(revision=OLDER)), now=200.0)
     assert (fpu.status().last_outcome, fpu.status().last_check) == ("current", 200.0)
     run_check(b"nope", now=300.0)
     assert fpu.status().last_outcome == "refused"
@@ -186,6 +192,25 @@ def test_a_fetch_that_raises_something_else_is_a_failed_check(home: Path) -> Non
         raise RuntimeError("surprise")
 
     assert fpu.check(fetch=boom, now=1.0).outcome == "failed"
+
+
+def test_a_revision_with_a_huge_number_is_refused_and_recorded(home: Path) -> None:
+    for n in ("12345", "9" * 5000):
+        result = run_check(as_bytes(pack_dict(revision=f"{YEAR + 1}.01.{n}")), now=77.0)
+        assert result.outcome == "refused" and result.revision == BUNDLED
+        assert (fpu.status().last_outcome, fpu.status().last_check) == ("refused", 77.0)
+        assert not list(stored(home).parent.glob(".incoming-*"))
+
+
+def test_check_never_raises_and_always_records_a_state(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(fix_pack, "revision_key", boom)
+    result = run_check(as_bytes(pack_dict()), now=55.0)
+    assert result.outcome == "failed" and result.message == "The check failed. Try again later."
+    assert (fpu.status().last_outcome, fpu.status().last_check) == ("failed", 55.0)
+    assert not stored(home).exists() and not list(stored(home).parent.glob(".incoming-*"))
 
 
 # --------------------------------------------------------------------------- #
@@ -213,7 +238,7 @@ def test_a_good_download_is_used(home: Path) -> None:
     [
         b"{ broken",
         b"",
-        as_bytes(pack_dict(revision="2026.11.1")),
+        as_bytes(pack_dict(revision=OLDER)),
         as_bytes(pack_dict(revision=BUNDLED)),
         as_bytes(pack_dict(rules=[])),
         as_bytes(pack_dict(good_rule(source="https://example.org/x"))),
@@ -351,6 +376,83 @@ def test_reset_removes_the_download_and_the_claim(home: Path) -> None:
 def test_reset_with_nothing_stored(home: Path) -> None:
     assert fpu.reset() is False
     assert fpu.status().last_outcome == ""
+
+
+def left_of(home: Path) -> Any:
+    return json.loads(state_file(home).read_text()).get("left")
+
+
+def go_back(home: Path, revision: str = NEWER) -> None:
+    assert run_check(as_bytes(pack_dict(revision=revision)), now=100.0).outcome == "updated"
+    assert fpu.reset() is True
+    assert left_of(home) == revision
+
+
+def test_reset_remembers_the_revision_it_removed(home: Path) -> None:
+    go_back(home)
+    status = fpu.status()
+    assert status.origin == "bundled" and status.last_outcome == "reset" and status.last_check == 100.0
+
+
+def test_reset_records_left_without_a_readable_state(home: Path) -> None:
+    put(home, as_bytes(pack_dict()))
+    assert not state_file(home).exists()
+    assert fpu.reset() is True
+    assert left_of(home) == NEWER
+    assert fpu.status().last_outcome == "reset"
+
+
+def test_an_automatic_check_does_not_take_the_revision_that_was_left(home: Path) -> None:
+    go_back(home)
+    result = fpu.check(fetch=lambda: as_bytes(pack_dict()), now=200.0, automatic=True)
+    assert result.outcome == "current" and result.revision == BUNDLED
+    assert NEWER in result.message and "Check now" in result.message and len(result.message) < 200
+    assert not stored(home).exists() and fpu.active_pack().origin == "bundled"
+    assert left_of(home) == NEWER
+    assert fpu.status().last_check == 200.0 and not fpu.due(now=200.0 + 60)
+
+
+def test_an_automatic_check_takes_a_higher_revision_and_forgets_the_left_one(home: Path) -> None:
+    go_back(home)
+    higher = f"{YEAR + 1}.01.2"
+    result = fpu.check(fetch=lambda: as_bytes(pack_dict(revision=higher)), now=200.0, automatic=True)
+    assert result.outcome == "updated" and result.revision == higher
+    assert left_of(home) is None
+
+
+def test_a_manual_check_takes_the_left_revision_again(home: Path) -> None:
+    go_back(home)
+    result = fpu.check(fetch=lambda: as_bytes(pack_dict()), now=200.0)
+    assert result.outcome == "updated" and result.revision == NEWER
+    assert fpu.active_pack().origin == "downloaded" and left_of(home) is None
+
+
+def test_a_failed_check_in_between_keeps_the_left_revision(home: Path) -> None:
+    go_back(home)
+    assert run_check(error="offline", now=200.0).outcome == "failed"
+    assert run_check(b"nope", now=300.0).outcome == "refused"
+    assert left_of(home) == NEWER
+    assert fpu.check(fetch=lambda: as_bytes(pack_dict()), now=400.0, automatic=True).outcome == "current"
+
+
+def test_left_survives_an_older_pack_answer(home: Path) -> None:
+    go_back(home)
+    assert run_check(as_bytes(pack_dict(revision=OLDER)), now=200.0).outcome == "current"
+    assert left_of(home) == NEWER
+
+
+@pytest.mark.parametrize("bad", ["soon", ["2030.01.1"], 5, None, "2026.11.12345", "2026.11." + "9" * 5000, ""])
+def test_a_bad_left_value_is_ignored(home: Path, bad: Any) -> None:
+    write_state(home, json.dumps({"time": 5, "outcome": "reset", "message": "m", "left": bad}))
+    result = fpu.check(fetch=lambda: as_bytes(pack_dict()), now=200.0, automatic=True)
+    assert result.outcome == "updated"
+    assert fpu.status().last_outcome == "updated"
+
+
+def test_left_is_read_even_when_the_other_state_fields_are_bad(home: Path) -> None:
+    write_state(home, json.dumps({"time": "x", "left": NEWER}))
+    assert fpu.status().last_check is None
+    assert fpu.check(fetch=lambda: as_bytes(pack_dict()), now=200.0, automatic=True).outcome == "current"
 
 
 def test_the_store_is_under_the_current_home(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

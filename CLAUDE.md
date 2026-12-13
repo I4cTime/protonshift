@@ -90,11 +90,19 @@ is conventions and constraints only.
   pack in use (so an old pack cannot be replayed to bring back a withdrawn
   rule), and runs the stored file through
   `fix_pack.load_pack` again at every load (a copy changed on disk is
-  checked like a fresh download). In `core/fix_pack.py`, `SOURCE_HOSTS` and
+  checked like a fresh download). The number N in a revision
+  is one to four digits, so no revision can overflow `int()`, and `check()`
+  never raises: any surprise ends as a recorded "failed". "Back to the
+  built-in fixes" records the revision it left in `state.json`; the daily
+  check does not take that revision again, only a higher one, and "Check
+  now" takes any revision higher than the pack in use. In `core/fix_pack.py`, `SOURCE_HOSTS` and
   `_WEB_ADDRESS_RE` (no web address in a title, cause or `manual` text) hold
   for every pack: a rule's link is opened in the user's browser, and now
   that a pack can come from the network, that link must stay on the sites
-  rules are drawn from. Tests: `tests/test_core_safety.py` and
+  rules are drawn from. Pack text may not hold an invisible
+  format character (Unicode category `Cf`), and the web address check reads it
+  after NFKC normalization, so full-width letters do not slip past; the user's
+  own fixes are not held to this. Tests: `tests/test_core_safety.py` and
   `tests/test_fix_pack_updates.py`.
 - If you touch any of these, add/update the corresponding case in
   `tests/test_core_safety.py` (`tests/test_snapshots.py` for the snapshot

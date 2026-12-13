@@ -104,6 +104,7 @@ class FakeCore:
         self.next_outcome = ("current", "You have the newest fixes.")
         self.last: tuple[float, str, str] | None = None
         self.calls: list[str] = []
+        self.automatic: list[bool] = []
 
     def status(self) -> fpu.Status:
         self.calls.append("status")
@@ -114,8 +115,9 @@ class FakeCore:
         self.calls.append("due")
         return self.is_due
 
-    def check(self) -> fpu.CheckResult:
+    def check(self, *, automatic: bool = False) -> fpu.CheckResult:
         self.calls.append("check")
+        self.automatic.append(automatic)
         outcome, message = self.next_outcome
         if outcome == "updated":
             self.revision, self.origin = "2026.12.1", "downloaded"
@@ -180,7 +182,7 @@ def test_yes_is_stored_beside_the_other_settings_and_checks_when_due(core: FakeC
     ctl.setAutomatic(True)
     assert ctl.choice == "on"
     assert _settings(home) == {"mode": "dark", "fixPackUpdates": True}
-    assert core.calls.count("check") == 1
+    assert core.calls.count("check") == 1 and core.automatic == [True]
     assert ctl.lastOutcome == "current" and ctl.lastMessage == "You have the newest fixes."
     assert not ctl.checking
     # checked a moment ago: not due again
@@ -201,7 +203,7 @@ def test_check_now_ignores_due(core: FakeCore):
     core.is_due = False
     ctl = FixPackController()
     ctl.checkNow()
-    assert core.calls.count("check") == 1
+    assert core.calls.count("check") == 1 and core.automatic == [False]
     assert "due" not in core.calls
 
 
