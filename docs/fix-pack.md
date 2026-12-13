@@ -45,10 +45,10 @@ than it has with Steam.
 - `format` must be exactly `protonshift-fix-pack`.
 - `version` is the schema version, an integer. A pack with a higher version
   than the app understands is rejected whole.
-- `revision` names this edition of the data: `YYYY.MM.N`. Revisions are
-  ordered by their three numbers (year, month, N), so `2026.12.2` is newer
-  than `2026.11.9` and older than `2026.12.10`. Every change to the pack
-  gets a higher revision.
+- `revision` names this edition of the data: `YYYY.MM.N`, where N is a
+  number of one to four digits. Revisions are ordered by their three numbers
+  (year, month, N), so `2026.12.2` is newer than `2026.11.9` and older than
+  `2026.12.10`. Every change to the pack gets a higher revision.
 - `rules` is a list. A rule that fails validation is dropped and reported;
   the other rules still load. (The test suite is stricter than the loader:
   for the bundled pack, any invalid rule fails the build.)
@@ -89,7 +89,10 @@ Titles and causes are plain text. They are shown as text, never as markup,
 and may not be blank or contain line breaks or other control characters; the
 same goes for the text of a `manual` action. None of the three may contain a
 web address (`http://`, `https://` or `www.`, in any case): the one link a
-rule carries is its `source`.
+rule carries is its `source`. So that the check cannot be stepped around,
+none of the three may contain an invisible format character (a zero-width
+space, for example), and full-width and other compatibility forms of a
+character are read as the plain character.
 
 The host of `source` must be exactly one of `github.com`,
 `gitlab.winehq.org`, `bugs.winehq.org`, `gitlab.freedesktop.org`,
@@ -268,8 +271,11 @@ app can use newer rules than the ones it shipped with.
   The address is fixed in the app. No setting, file or environment variable
   changes it.
 - How it gets there: when a change to `protonshift/core/data/fix_pack.json`
-  is merged to `main`, a workflow checks the file once more and copies it to
-  the branch. Before the merge, CI has already refused a pack in which any
+  (or to the publishing workflow itself) is merged to `main`, a workflow
+  checks the file once more and copies it to the branch; a file identical to
+  the published one is not published again. The tests run in a job that
+  cannot write to the repository, and the job that writes the branch installs
+  nothing. Before the merge, CI has already refused a pack in which any
   rule fails validation, a rule without its sample in
   `tests/test_fix_pack_rules.py`, and a changed pack whose revision is not
   higher than the one on `main`.
@@ -302,7 +308,10 @@ stays. The accepted file is kept in `~/.config/protonshift/fix-pack/` and is
 read through the same loader every time, so a copy that was changed on disk
 is checked like a fresh download. When the app itself is updated and its
 bundled pack is at least as new, the bundled pack is used. "Back to the
-built-in fixes" deletes the downloaded file.
+built-in fixes" deletes the downloaded file, and the app remembers which
+revision was left: the daily check does not take that revision again, only a
+higher one. "Check now" takes any revision higher than the pack in use,
+the one that was left included.
 
 The whole pack in use comes from one file: rules from the bundled and the
 downloaded pack are never mixed. While a downloaded pack is in use, Diagnose
