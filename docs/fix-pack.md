@@ -302,7 +302,7 @@ stays. The accepted file is kept in `~/.config/protonshift/fix-pack/` and is
 read through the same loader every time, so a copy that was changed on disk
 is checked like a fresh download. When the app itself is updated and its
 bundled pack is at least as new, the bundled pack is used. "Back to the
-built-in pack" deletes the downloaded file.
+built-in fixes" deletes the downloaded file.
 
 The whole pack in use comes from one file: rules from the bundled and the
 downloaded pack are never mixed. While a downloaded pack is in use, Diagnose
