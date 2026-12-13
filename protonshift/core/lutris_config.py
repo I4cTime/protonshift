@@ -90,7 +90,9 @@ _ESCAPES = {
 _HEX_ESCAPES = {"x": 2, "u": 4, "U": 8}
 
 # Characters PyYAML refuses in a stream, plus line breaks it knows and we do not.
-_BAD_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]")
+_BAD_CHARS = frozenset(map(chr, (
+    *range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F, 0x85, 0x2028, 0x2029,
+)))
 # A plain scalar may not start with these (PyYAML scanner.check_plain).
 _NOT_PLAIN_START = frozenset("[]{},#&*!|>%@`")
 
@@ -113,7 +115,7 @@ def _tail_is_empty(rest: str) -> bool:
 class _Reader:
     def __init__(self, text: str) -> None:
         text = text.removeprefix("\ufeff")
-        if _BAD_CHARS.search(text):
+        if not _BAD_CHARS.isdisjoint(text):
             raise _Unsupported("control character")
         self.lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         self.i = 0
